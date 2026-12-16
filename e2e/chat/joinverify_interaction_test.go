@@ -1,0 +1,258 @@
+package chat_test
+
+// 入群验证的按钮回调链路：按钮点下去要能改动会话状态。
+//
+// 回归点：群里 INTERACTION_CREATE 只带 group_member_openid，
+// 基座早先只读 user_openid，导致回调的 user_id 恒为 0，
+// 于是 "按 (群, 人) 找会话" 永远找不到 —— 换一题/重置/提交全都没反应。
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/FloatTech/NanoBot/v2/internal/fakeplatform"
+	jv "github.com/FloatTech/NanoBot/v2/plugin/joinverify"
+)
+
+// interaction 构造一条群聊按钮回调。
+func interaction(t *testing.T, h *harness, group, member, data string) {
+	t.Helper()
+	h.n++
+	raw, err := json.Marshal(map[string]interface{}{
+		"id": fmt.Sprintf("EVT_IV%d", h.n), "op": 0, "s": h.n, "t": "INTERACTION_CREATE",
+		"d": map[string]interface{}{
+			"id":                  fmt.Sprintf("INT_%d", h.n),
+			"type":                11,
+			"scene":               "group",
+			"chat_type":           1,
+			"group_openid":        group,
+			"group_member_openid": member,
+			"timestamp":           "2026-11-30T10:05:21+08:00",
+			"data": map[string]interface{}{
+				"type": 11,
+				"resolved": map[string]interface{}{
+					"button_data": data, "button_id": data,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.bot.Feed(raw); err != nil {
+		t.Fatalf("feed interaction: %v", err)
+	}
+}
+
+func TestJoinVerifyInteractionDrivesState(t *testing.T) {
+	h := newHarness(t)
+
+	// 管理员自己开一道测试题
+	if got := h.sayAs(t, "G_JV", "U_JV", "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+
+	// 点「重置」：会话存在才会有回复
+	interaction(t, h, "G_JV", "U_JV", "reset")
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		if !strings.Contains(body.Content, "清空") {
+			t.Fatalf("重置的回复不对: %q", body.Content)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("点「重置」没有任何反应（回调没落到会话上）")
+	}
+
+	// 点「换一题」：应当发新题面（图片消息或 markdown）
+	interaction(t, h, "G_JV", "U_JV", "next")
+	select {
+	case <-h.fp.Sent:
+	case <-time.After(10 * time.Second):
+		t.Fatal("点「换一题」没有发新题")
+	}
+}
+
+// 只有被验证的那个人能操作：别人点按钮必须被忽略（不会出现"已清空"之类的回复）。
+func TestJoinVerifyIgnoresOtherUsers(t *testing.T) {
+	h := newHarness(t)
+
+	if got := h.sayAs(t, "G_JV2", "U_JV2", "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+
+	// 题面是"图片 + 文字按钮"两条消息，先清掉残留
+	for {
+		select {
+		case <-h.fp.Sent:
+			continue
+		case <-time.After(300 * time.Millisecond):
+		}
+		break
+	}
+
+	// 路人点「重置」：不该有任何反应
+	interaction(t, h, "G_JV2", "U_STRANGER", "reset")
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		t.Fatalf("别人点按钮不该有回复，却收到: %q", body.Content)
+	case <-time.After(2 * time.Second):
+	}
+
+	// 本人点「重置」：正常有回复
+	interaction(t, h, "G_JV2", "U_JV2", "reset")
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		if !strings.Contains(body.Content, "清空") {
+			t.Fatalf("本人点击的回复不对: %q", body.Content)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("本人点「重置」没有反应")
+	}
+}
+
+// 题面发送失败 → 本次验证作废，等一会儿自动重发，而不是让用户面对"没有题"的验证。
+func TestJoinVerifyRetriesAfterSendFailure(t *testing.T) {
+	h := newHarness(t)
+	jv.SetRetryDelayForTest(400 * time.Millisecond)
+	defer jv.SetRetryDelayForTest(60 * time.Second)
+
+	// 第 1 次是"（测试模式）"提示，第 2 次是题面图片：让图片那一次失败
+	// （图片失败 → 本次验证作废 → 重试提示），后续消息都能正常发出
+	var mu sync.Mutex
+	fails := 0
+	h.fp.SendInterceptor = func(attempts int, r fakeplatform.Request) *fakeplatform.SendResult {
+		mu.Lock()
+		defer mu.Unlock()
+		if attempts == 2 && fails < 1 {
+			fails++
+			return &fakeplatform.SendResult{Status: 500, Body: map[string]interface{}{
+				"code": 500, "message": "server error",
+			}}
+		}
+		return nil
+	}
+
+	h.sayAs(t, "G_JV3", "U_JV3", "admin", "/测试入群验证", 3*time.Second)
+
+	// 之后应该能看到"重新发送题面"的提示 + 新的题面
+	deadline := time.After(15 * time.Second)
+	sawRetry := false
+	for !sawRetry {
+		select {
+		case r := <-h.fp.Sent:
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.Unmarshal(r.Body, &body)
+			if strings.Contains(body.Content, "重新发送题面") {
+				sawRetry = true
+			}
+		case <-deadline:
+			t.Fatal("发送失败后没有安排重试")
+		}
+	}
+}
+
+// 题面只发一条消息（markdown 图文混排 + 按钮），不再"图片一条 + 文字一条"刷屏。
+func TestJoinVerifySendsSingleMessage(t *testing.T) {
+	h := newHarness(t)
+	h.sayAs(t, "G_ONE", "U_ONE", "admin", "/测试入群验证", 20*time.Second)
+
+	var first map[string]interface{}
+	select {
+	case r := <-h.fp.Sent:
+		_ = json.Unmarshal(r.Body, &first)
+	case <-time.After(15 * time.Second):
+		t.Fatal("测试入群验证没有发消息")
+	}
+
+	md, _ := first["markdown"].(map[string]interface{})
+	content, _ := md["content"].(string)
+	if !strings.Contains(content, "![") {
+		t.Fatalf("markdown 里没有题面图片: %q", content)
+	}
+	if _, ok := first["keyboard"]; !ok {
+		t.Fatalf("同一条消息里没有按钮: %v", first)
+	}
+
+	// 紧接着不该再有第二条（题目只发一条）
+	select {
+	case r := <-h.fp.Sent:
+		var body map[string]interface{}
+		_ = json.Unmarshal(r.Body, &body)
+		t.Fatalf("题面发了不止一条，第二条: %v", body)
+	case <-time.After(1500 * time.Millisecond):
+	}
+}
+
+// 验证过程中当事人自己退群：群里要收到一条"验证已取消"，而不是只有日志。
+func TestJoinVerifyLeaveCancelsWithNotice(t *testing.T) {
+	h := newHarness(t)
+
+	// 给 G_LEAVE 开启验证（会先做主动消息前置检查；fake 平台默认允许）
+	if got := h.sayAs(t, "G_LEAVE", "U_ADM", "admin", "/开启入群验证", 20*time.Second); got == "" {
+		t.Skip("本群无法开启（可能未授权主动消息），跳过")
+	}
+
+	// 新人入群 → 出题
+	h.n++
+	join, _ := json.Marshal(map[string]interface{}{
+		"id": fmt.Sprintf("EVT_JOIN%d", h.n), "op": 0, "s": h.n, "t": "GROUP_MEMBER_ADD",
+		"d": map[string]interface{}{
+			"timestamp": 1794896000, "group_openid": "G_LEAVE", "member_openid": "U_LEAVE",
+		},
+	})
+	if err := h.bot.Feed(join); err != nil {
+		t.Fatalf("feed join: %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+
+	// 当事人退群
+	h.n++
+	leave, _ := json.Marshal(map[string]interface{}{
+		"id": fmt.Sprintf("EVT_LEFT%d", h.n), "op": 0, "s": h.n, "t": "GROUP_MEMBER_REMOVE",
+		"d": map[string]interface{}{
+			"timestamp": 1794896100, "group_openid": "G_LEAVE", "member_openid": "U_LEAVE",
+		},
+	})
+	if err := h.bot.Feed(leave); err != nil {
+		t.Fatalf("feed leave: %v", err)
+	}
+
+	// 群里应出现"退出了群聊…验证已自动取消"
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case r := <-h.fp.Sent:
+			var body map[string]interface{}
+			_ = json.Unmarshal(r.Body, &body)
+			txt, _ := body["content"].(string)
+			if md, ok := body["markdown"].(map[string]interface{}); ok {
+				if c, ok := md["content"].(string); ok {
+					txt += c
+				}
+			}
+			if strings.Contains(txt, "退出了群聊") {
+				return // ok
+			}
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	t.Fatal("退群后群里没有收到取消提示")
+}

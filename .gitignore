@@ -1,0 +1,18 @@
+# build output
+/bin/
+*.exe
+
+# runtime state (id map MUST be backed up on real deployments)
+/data/
+
+# local config (contains secrets)
+/bots.yaml
+
+# 测试/插件运行期残留：control 素材、下载缓存、Edge profile。
+# 这些目录由 `go test ./...` / e2e 在包目录下生成（单次实测可达数百 MB），
+# 不是源码，也不该进版本库。
+/e2e/*/data/
+/plugin/*/data/
+
+# 本机自检截图（含主机名等），不要提交
+/plugin/aifalse/status-card.png

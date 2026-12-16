@@ -1,0 +1,247 @@
+package nb
+
+// 素材管理 (media-images) and Markdown template tests.
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/wdvxdr1123/ZeroBot/message"
+
+	"github.com/FloatTech/NanoBot/v2/internal/fakeplatform"
+)
+
+func pngBytes(n int) []byte {
+	// A minimal PNG signature followed by filler; the fake platform does not
+	// validate the body, only the declared metadata.
+	out := make([]byte, 0, n+8)
+	out = append(out, 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n')
+	for len(out) < n+8 {
+		out = append(out, byte(len(out)%251))
+	}
+	return out
+}
+
+// TestUploadMediaImage runs prepare → PUT → complete and returns the reference.
+func TestUploadMediaImage(t *testing.T) {
+	b, fp := newTestBot(t)
+	data := pngBytes(64)
+
+	ref, err := b.ResolveMediaImage(context.Background(), "chart.png", data)
+	if err != nil {
+		t.Fatalf("ResolveMediaImage: %v", err)
+	}
+	if ref != fakeplatform.MediaImageURL {
+		t.Fatalf("ref = %q", ref)
+	}
+
+	var prepares, puts, completes int
+	for _, r := range fp.Requests() {
+		switch {
+		case strings.HasSuffix(r.Path, "/media-images/prepare"):
+			prepares++
+			var body map[string]interface{}
+			_ = json.Unmarshal(r.Body, &body)
+			if body["content_type"] != "image/png" {
+				t.Fatalf("content_type = %v", body["content_type"])
+			}
+			sum := md5.Sum(data)
+			if body["md5"] != hex.EncodeToString(sum[:]) {
+				t.Fatalf("md5 = %v, want %s", body["md5"], hex.EncodeToString(sum[:]))
+			}
+			if int(body["file_size"].(float64)) != len(data) {
+				t.Fatalf("file_size = %v", body["file_size"])
+			}
+		case strings.HasPrefix(r.Path, "/presigned-media/"):
+			puts++
+		case strings.HasSuffix(r.Path, "/media-images/complete"):
+			completes++
+		}
+	}
+	if prepares != 1 || puts != 1 || completes != 1 {
+		t.Fatalf("prepare/put/complete = %d/%d/%d, want 1/1/1", prepares, puts, completes)
+	}
+}
+
+// TestMediaImageCacheSkipsReupload protects the 100-image quota.
+func TestMediaImageCacheSkipsReupload(t *testing.T) {
+	b, fp := newTestBot(t)
+	data := pngBytes(32)
+	ctx := context.Background()
+	if _, err := b.ResolveMediaImage(ctx, "a.png", data); err != nil {
+		t.Fatal(err)
+	}
+	before := fp.Count(func(r fakeplatform.Request) bool {
+		return strings.HasSuffix(r.Path, "/media-images/prepare")
+	})
+	if _, err := b.ResolveMediaImage(ctx, "a.png", data); err != nil {
+		t.Fatal(err)
+	}
+	after := fp.Count(func(r fakeplatform.Request) bool {
+		return strings.HasSuffix(r.Path, "/media-images/prepare")
+	})
+	if after != before {
+		t.Fatalf("second upload re-prepared: %d -> %d", before, after)
+	}
+}
+
+// TestMediaImageRejectsOversizeAndBadType mirrors the documented limits.
+func TestMediaImageRejectsOversizeAndBadType(t *testing.T) {
+	b, _ := newTestBot(t)
+	if _, err := b.ResolveMediaImage(context.Background(), "big.png", make([]byte, mediaImageLimit+1)); err == nil {
+		t.Fatal("oversize image should be rejected")
+	}
+	if _, err := b.ResolveMediaImage(context.Background(), "note.txt", []byte("plain text")); err == nil {
+		t.Fatal("non-image should be rejected")
+	}
+}
+
+// TestMarkdownTemplateSegment covers the template message shape.
+func TestMarkdownTemplateSegment(t *testing.T) {
+	b, fp := newTestBot(t)
+	_ = b.Feed(fakeplatform.Event("G1", "U1", "hi", "MSG_A"))
+
+	_, err := b.SendGroup(context.Background(), "G1", message.Message{
+		MarkdownTemplate("101993071_1658748972",
+			MarkdownParamKV("title", "标题"),
+			MarkdownParamKV("image", "https://example.com/a.png"),
+		),
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	body := sendBodyAt(t, fp, 0)
+	if int(body["msg_type"].(float64)) != 2 {
+		t.Fatalf("msg_type = %v", body["msg_type"])
+	}
+	md := body["markdown"].(map[string]interface{})
+	if md["custom_template_id"] != "101993071_1658748972" {
+		t.Fatalf("template id = %v", md["custom_template_id"])
+	}
+	params, _ := md["params"].([]interface{})
+	if len(params) != 2 {
+		t.Fatalf("params = %v", md["params"])
+	}
+	first := params[0].(map[string]interface{})
+	if first["key"] != "title" {
+		t.Fatalf("param[0] = %v", first)
+	}
+	if _, has := md["content"]; has {
+		t.Fatalf("template markdown must not carry content: %v", md)
+	}
+}
+
+// TestMarkdownRejectsContentAndTemplate enforces platform error 50057.
+func TestMarkdownRejectsContentAndTemplate(t *testing.T) {
+	b, _ := newTestBot(t)
+	_ = b.Feed(fakeplatform.Event("G1", "U1", "hi", "MSG_A"))
+
+	seg := MarkdownTemplate("tpl")
+	seg.Data["content"] = "native content"
+	if _, err := b.SendGroup(context.Background(), "G1", message.Message{seg}); err == nil {
+		t.Fatal("content + template should be rejected")
+	} else if !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+// TestMarkdownEmptyIsRejected catches a markdown segment with no payload.
+func TestMarkdownEmptyIsRejected(t *testing.T) {
+	b, _ := newTestBot(t)
+	_ = b.Feed(fakeplatform.Event("G1", "U1", "hi", "MSG_A"))
+	if _, err := b.SendGroup(context.Background(), "G1", message.Message{MarkdownSegment("")}); err == nil {
+		t.Fatal("empty markdown should be rejected")
+	}
+}
+
+// TestMarkdownImageSnippet checks the helper renders the documented syntax.
+func TestMarkdownImageSnippet(t *testing.T) {
+	got := MarkdownImage("图表", "https://example.com/a.png", 800, 400)
+	want := "![图表 #800px #400px](https://example.com/a.png)"
+	if got != want {
+		t.Fatalf("snippet = %q, want %q", got, want)
+	}
+	if got := MarkdownImage("x", fakeplatform.MediaImageURL, 0, 0); got != "![x](qqbot-media://image/v1/fake_token)" {
+		t.Fatalf("snippet without size = %q", got)
+	}
+}
+
+// TestMarkdownReferencesUploadedMaterial is the end-to-end story: upload local
+// bytes, embed the qqbot-media reference in markdown, send it.
+func TestMarkdownReferencesUploadedMaterial(t *testing.T) {
+	b, fp := newTestBot(t)
+	_ = b.Feed(fakeplatform.Event("G1", "U1", "hi", "MSG_A"))
+
+	ref, err := b.ResolveMediaImage(context.Background(), "chart.png", pngBytes(48))
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	md := "## 报表\n\n" + MarkdownImage("图表", ref, 800, 400)
+	if _, err := b.SendGroup(context.Background(), "G1", message.Message{MarkdownSegment(md)}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	body := sendBodyAt(t, fp, 0)
+	content := body["markdown"].(map[string]interface{})["content"].(string)
+	if !strings.Contains(content, "qqbot-media://image/v1/") {
+		t.Fatalf("markdown does not reference the material: %q", content)
+	}
+	if !bytes.Contains([]byte(content), []byte("![图表 #800px #400px]")) {
+		t.Fatalf("snippet malformed: %q", content)
+	}
+}
+
+// TestListAndDeleteMediaImages covers the two management calls.
+func TestListAndDeleteMediaImages(t *testing.T) {
+	b, fp := newTestBot(t)
+	ctx := context.Background()
+
+	// fake 平台的素材库是空的，先上传一张
+	if _, err := b.ResolveMediaImage(ctx, "chart.png", pngBytes(64)); err != nil {
+		t.Fatalf("seed upload: %v", err)
+	}
+
+	list, err := b.ListMediaImages(ctx, "")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list.Images) != 1 || list.Images[0].ImageID != "img_1" {
+		t.Fatalf("list = %+v", list)
+	}
+	if err := b.DeleteMediaImage(ctx, "img_1"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if n := fp.Count(func(r fakeplatform.Request) bool {
+		return r.Method == "DELETE" && strings.Contains(r.Path, "/media-images/")
+	}); n != 1 {
+		t.Fatalf("delete calls = %d", n)
+	}
+}
+
+// TestMarkdownImageRejectsBase64 documents the finding: markdown 图片只认公网 URL
+// 或 qqbot-media://，base64 的 data URI 不在支持范围内。本地图片必须先上传。
+func TestMarkdownImageUsesMediaReference(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b, err := New(Config{AppID: "7300", Secret: "s", BaseURL: fp.URL(), DataDir: t.TempDir(), Transport: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	data := []byte("\x89PNG\r\n\x1a\n fake png bytes")
+	snippet, err := b.MarkdownImageFromBytes(context.Background(), data, "cat.png", "猫", 320, 240)
+	if err != nil {
+		t.Fatalf("MarkdownImageFromBytes: %v", err)
+	}
+	if !strings.HasPrefix(snippet, "![猫 #320px #240px](qqbot-media://") {
+		t.Fatalf("snippet = %q, want a qqbot-media reference", snippet)
+	}
+	if strings.Contains(snippet, "base64") || strings.Contains(snippet, "data:") {
+		t.Fatalf("snippet must not embed base64: %q", snippet)
+	}
+}

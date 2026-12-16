@@ -1,0 +1,708 @@
+// Package joinverify 是「入群后验证」：新人进群先做一道手性碳验证题，
+// 通过才留下，超时或连错 N 次就移出群聊。
+//
+// 为什么是「入群后」而不是「申请阶段」：官方只有在机器人是群管理员时才推
+// GROUP_JOIN_REQUEST，而很多群并不走审批；GROUP_MEMBER_ADD 的覆盖面更广。
+// 代价是失败只能踢人（需要机器人是管理员 + 群主开了「移除群成员」）。
+package joinverify
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"image/png"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	ctrl "github.com/FloatTech/zbpctrl"
+	"github.com/FloatTech/zbputils/control"
+	zero "github.com/wdvxdr1123/ZeroBot"
+	"github.com/wdvxdr1123/ZeroBot/message"
+
+	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/sirupsen/logrus"
+
+	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
+)
+
+// config 是每群的验证配置。
+type config struct {
+	Enabled     bool `json:"enabled"`
+	TimeoutSec  int  `json:"timeout_sec"`
+	MaxAttempts int  `json:"max_attempts"`
+}
+
+func defaultConfig() config {
+	return config{Enabled: false, TimeoutSec: 600, MaxAttempts: 3}
+}
+
+type plugin struct {
+	mu       sync.Mutex
+	cfg      map[int64]config
+	sessions map[sessionKey]*session
+	sendFail map[sessionKey]int // 题面发送连续失败次数
+	path     string
+	rng      *rand.Rand
+}
+
+type sessionKey struct{ gid, uid int64 }
+
+type session struct {
+	// mu 保护下面所有可变字段。ZeroBot 对每个事件起 goroutine，
+	// 按钮回调与"换一题/超时"会并发访问同一个 session。
+	mu       sync.Mutex
+	key      sessionKey
+	ch       *challenge
+	selected map[string]bool
+	started  time.Time
+	deadline time.Time
+	attempts int
+	cfg      config
+	test     bool // 测试模式：失败/超时不踢人
+	timer    *time.Timer
+}
+
+// snapshot 返回当前题目与已选格子的拷贝（调用方无需持锁）。
+func (s *session) snapshot() (*challenge, map[string]bool, int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sel := make(map[string]bool, len(s.selected))
+	for k, v := range s.selected {
+		sel[k] = v
+	}
+	return s.ch, sel, s.attempts, s.cfg.MaxAttempts
+}
+
+// expired 判断是否已超时。
+func (s *session) expired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return time.Now().After(s.deadline)
+}
+
+// toggle 切换一个格子的选中状态。
+func (s *session) toggle(cell string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.selected[cell] {
+		delete(s.selected, cell)
+		return
+	}
+	s.selected[cell] = true
+}
+
+// clear 清空选择。
+func (s *session) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selected = map[string]bool{}
+}
+
+// bumpAttempt 增加一次机会消耗，返回剩余次数。
+func (s *session) bumpAttempt() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attempts++
+	return s.cfg.MaxAttempts - s.attempts
+}
+
+// reseed 换一道新题并重置选择/截止时间。
+func (s *session) reseed(ch *challenge) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ch = ch
+	s.selected = map[string]bool{}
+	s.deadline = time.Now().Add(time.Duration(s.cfg.TimeoutSec) * time.Second)
+}
+
+// setTimer 记录定时器（供 finish 停止）。
+func (s *session) setTimer(t *time.Timer) {
+	s.mu.Lock()
+	s.timer = t
+	s.mu.Unlock()
+}
+
+// stopTimer 停掉定时器。
+func (s *session) stopTimer() {
+	s.mu.Lock()
+	t := s.timer
+	s.timer = nil
+	s.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+}
+
+// 题面发送失败后的重试策略。
+var (
+	retryDelay     = 60 * time.Second // 失败后等多久重新发题
+	maxSendRetries = 3                // 连续失败几次就放弃（不再无限重试）
+)
+
+// SetRetryDelayForTest 只给测试用：缩短"发送失败后重试"的等待时间。
+func SetRetryDelayForTest(d time.Duration) { retryDelay = d }
+
+var p = &plugin{
+	cfg:      map[int64]config{},
+	sessions: map[sessionKey]*session{},
+	sendFail: map[sessionKey]int{},
+	rng:      rand.New(rand.NewSource(time.Now().UnixNano())),
+}
+
+func init() {
+	p.load()
+
+	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
+		// 插件本身默认开着（否则连 /开启入群验证 都发不出来），
+		// 是否真的验人由每群的 config.Enabled 决定，默认关闭。
+		DisableOnDefault: false,
+		Brief:            "入群验证",
+		Help: "- /开启入群验证 / 关闭入群验证\n" +
+			"- /入群验证状态\n",
+	})
+
+	// 新成员入群
+	engine.OnNotice().SetBlock(false).Handle(func(ctx *zero.Ctx) {
+		if ctx.Event.NoticeType != "group_increase" || ctx.Event.UserID == ctx.Event.SelfID {
+			return
+		}
+		p.onJoin(ctx)
+	})
+
+	// 退群：正在验证的人自己退了，直接取消会话（不踢人、不提示）
+	engine.OnNotice().SetBlock(false).Handle(func(ctx *zero.Ctx) {
+		if ctx.Event.NoticeType != "group_decrease" {
+			return
+		}
+		p.cancel(ctx, ctx.Event.GroupID, ctx.Event.UserID)
+	})
+
+	// 按钮回调
+	engine.OnNotice().SetBlock(false).Handle(func(ctx *zero.Ctx) {
+		if ctx.Event.NoticeType != "interaction" {
+			return
+		}
+		p.onInteraction(ctx)
+	})
+
+	engine.OnFullMatch("开启入群验证", zero.OnlyGroup, zero.AdminPermission).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) { p.setEnabled(ctx, true) })
+
+	engine.OnFullMatch("关闭入群验证", zero.OnlyGroup, zero.AdminPermission).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) { p.setEnabled(ctx, false) })
+
+	engine.OnFullMatch("入群验证状态", zero.OnlyGroup, zero.AdminPermission).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) { p.status(ctx) })
+
+	engine.OnFullMatchGroup([]string{"测试入群验证", "入群验证测试"}, zero.OnlyGroup, zero.AdminPermission).
+		SetBlock(true).Handle(func(ctx *zero.Ctx) { p.startTest(ctx) })
+}
+
+// ---- 配置与落盘 ----
+
+func (p *plugin) load() {
+	dir := filepath.Join("data", "JoinVerify")
+	p.path = filepath.Join(dir, "config.json")
+	_ = os.MkdirAll(dir, 0o755)
+	raw, err := os.ReadFile(p.path)
+	if err != nil {
+		return
+	}
+	var m map[string]config
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k, v := range m {
+		gid, err := strconv.ParseInt(k, 10, 64)
+		if err == nil {
+			p.cfg[gid] = v
+		}
+	}
+}
+
+func (p *plugin) save() {
+	p.mu.Lock()
+	m := make(map[string]config, len(p.cfg))
+	for gid, c := range p.cfg {
+		m[strconv.FormatInt(gid, 10)] = c
+	}
+	path := p.path
+	p.mu.Unlock()
+	raw, _ := json.MarshalIndent(m, "", "  ")
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	_ = os.WriteFile(path, raw, 0o644)
+}
+
+func (p *plugin) configOf(gid int64) config {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c, ok := p.cfg[gid]
+	if !ok {
+		c = defaultConfig()
+	}
+	if c.TimeoutSec <= 0 {
+		c.TimeoutSec = 600
+	}
+	if c.MaxAttempts <= 0 {
+		c.MaxAttempts = 3
+	}
+	return c
+}
+
+func (p *plugin) setConfig(gid int64, c config) {
+	p.mu.Lock()
+	p.cfg[gid] = c
+	p.mu.Unlock()
+	p.save()
+}
+
+// ---- 指令 ----
+
+func (p *plugin) setEnabled(ctx *zero.Ctx, on bool) {
+	gid := ctx.Event.GroupID
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		reply(ctx, "拿不到机器人实例，稍后再试。")
+		return
+	}
+
+	if on {
+		// 前置检查 1：入群事件不能被动回复，必须允许主动消息。
+		if !proactiveAllowed(ctx, bot, gid) {
+			reply(ctx, "无法开启：本群未允许机器人主动发送消息。\n"+
+				"入群/退群事件不支持被动回复（官方 40034027），验证题只能走主动消息。\n"+
+				"请群主在机器人资料页 → 设置 中打开「允许主动发送」，再执行 /开启入群验证。")
+			return
+		}
+		// 前置检查 2：失败时要踢人，需要机器人是管理员且群主开了移除权限。
+		if !bot.InGroupAdmin(context.Background(), gid) {
+			reply(ctx, "提示：机器人不是本群管理员，验证失败时将无法自动移出成员。\n"+
+				"（仍会开启验证，但请群主把机器人设为管理员并允许「移除群成员」）")
+		}
+	}
+
+	c := p.configOf(gid)
+	c.Enabled = on
+	p.setConfig(gid, c)
+	if on {
+		reply(ctx, "入群验证已开启。\n新成员入群后会收到一道手性碳验证题：\n· 时限 %d 秒\n· 最多 %d 次机会\n· 超时或连错将移出群聊（需机器人是管理员且群主开了「移除群成员」）", c.TimeoutSec, c.MaxAttempts)
+		return
+	}
+	reply(ctx, "入群验证已关闭。")
+}
+
+func (p *plugin) status(ctx *zero.Ctx) {
+	gid := ctx.Event.GroupID
+	c := p.configOf(gid)
+	state := "关闭"
+	if c.Enabled {
+		state = "开启"
+	}
+	p.mu.Lock()
+	pending := 0
+	for k := range p.sessions {
+		if k.gid == gid {
+			pending++
+		}
+	}
+	p.mu.Unlock()
+	reply(ctx, "入群验证：%s\n· 时限：%d 秒\n· 次数：%d 次\n· 当前待验证：%d 人", state, c.TimeoutSec, c.MaxAttempts, pending)
+}
+
+// ---- 主流程 ----
+
+func (p *plugin) onJoin(ctx *zero.Ctx) {
+	gid := ctx.Event.GroupID
+	c := p.configOf(gid)
+	if !c.Enabled {
+		return
+	}
+	p.start(ctx, ctx.Event.UserID, c, false)
+}
+
+func (p *plugin) startTest(ctx *zero.Ctx) {
+	c := p.configOf(ctx.Event.GroupID)
+	c.Enabled = true
+	p.start(ctx, ctx.Event.UserID, c, true)
+}
+
+func (p *plugin) start(ctx *zero.Ctx, uid int64, c config, test bool) {
+	key := sessionKey{gid: ctx.Event.GroupID, uid: uid}
+	p.mu.Lock()
+	if old, ok := p.sessions[key]; ok {
+		old.stopTimer() // 走 s.mu，别直接碰 old.timer（与 stopTimer/finish 的加锁约定一致）
+		delete(p.sessions, key)
+	}
+	ch := newChallenge(p.rng)
+	s := &session{
+		key: key, ch: ch, selected: map[string]bool{},
+		started: time.Now(), cfg: c, test: test,
+	}
+	s.deadline = s.started.Add(time.Duration(c.TimeoutSec) * time.Second)
+	_ = s
+	p.sessions[key] = s
+	timeout := time.Duration(c.TimeoutSec) * time.Second
+	p.mu.Unlock()
+
+	if test {
+		sendText(ctx, "（测试模式，不会踢人）")
+	}
+	if !p.sendChallenge(ctx, s, "") {
+		p.abortAndRetry(ctx, s, "题面发送失败")
+		return
+	}
+
+	s.setTimer(time.AfterFunc(timeout, func() {
+		p.onTimeout(ctx, key, s)
+	}))
+}
+
+// sendChallenge 把题面渲染成**一条** markdown 消息（文字 + 图片 + 按钮）。
+//
+// 以前是"图片消息 + 文字按钮消息"两条，群里刷屏；官方 markdown 支持
+// 图文混排（![alt](url)），图片走素材管理上传拿 qqbot-media:// 引用，
+// 于是文字、题面图、按钮可以合并成一条。
+//
+// 返回 false 表示没发出去（调用方会作废本次并安排重试）。
+func (p *plugin) sendChallenge(ctx *zero.Ctx, s *session, intro string) bool {
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		return false
+	}
+	gid := s.key.gid
+
+	// 入群事件不支持 event_id 被动回复（会 40034027），只能发主动消息。
+	if !proactiveAllowed(ctx, bot, gid) {
+		logrus.Warnf("[joinverify] 本群不允许主动消息，无法发送验证题（gid=%d）", gid)
+		return false
+	}
+
+	ch, _, attempts, maxAttempts := s.snapshot()
+	if ch == nil {
+		return false
+	}
+
+	// 题面图：本地 PNG → 素材上传 → markdown 图片引用（单条消息图文混排）
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, ch.img); err != nil {
+		logrus.Warnf("[joinverify] 题面图片编码失败: %v", err)
+		return false
+	}
+	upctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	imgMD, err := bot.MarkdownImageFromBytes(upctx, buf.Bytes(), "joinverify.png", "题面", 660, 457)
+	cancel()
+	if err != nil {
+		logrus.Warnf("[joinverify] 题面上传素材失败（gid=%d）: %v", gid, err)
+		return false
+	}
+
+	left := maxAttempts - attempts
+	at := nb.MarkdownAt(ctx, s.key.uid)
+	// 剩余时间按**入群那一刻**算：换题只换图、不重置超时定时器，
+	// 所以文案必须说清"换题不延长"，否则用户会以为还有整整一个周期。
+	hardDeadline := s.started.Add(time.Duration(s.cfg.TimeoutSec) * time.Second)
+	remain := int(time.Until(hardDeadline).Seconds())
+	if remain < 0 {
+		remain = 0
+	}
+	text := fmt.Sprintf("%s欢迎 %s 加入本群，本群已开启验证。\n"+
+		"请选择图中**所有含手性碳的区域**，然后点「提交」。\n"+
+		"剩余约 **%d 秒**（自入群起算，换题不延长时间）；超时或验证失败将自动移出。"+
+		"您还可以更换 %d 次题目。\n\n%s\n\n"+
+		"提示：共有 **%d** 个正确区域。",
+		func() string {
+			if intro == "" {
+				return ""
+			}
+			return intro + "\n"
+		}(),
+		at, remain, left, imgMD, len(ch.Answer))
+
+	kb := p.keyboard(s, ctx.Event.SelfID)
+	if id := ctx.SendGroupMessage(gid, []message.Segment{
+		nb.MarkdownSegment(text),
+		nb.KeyboardSegment(kb),
+	}); id == 0 {
+		logrus.Warnf("[joinverify] 题面发送失败（gid=%d uid=%d），本次验证作废并安排重试", gid, s.key.uid)
+		return false
+	}
+	return true
+}
+
+// keyboard 生成 4 行按钮：3 行格子 + 1 行操作。
+func (p *plugin) keyboard(s *session, selfID int64) nb.Keyboard {
+	_, selected, _, _ := s.snapshot()
+	memberOID := ""
+	if b, ok := nb.BotOf(selfID); ok {
+		if oid, ok := b.IDs().OID(s.key.uid); ok {
+			memberOID = oid
+		}
+	}
+	perm := &nb.Permission{Type: 2}
+	if memberOID != "" {
+		perm = &nb.Permission{Type: 0, SpecifyUserIDs: []string{memberOID}}
+	}
+	mk := func(label, data string) nb.Button {
+		return nb.Button{
+			ID:         data,
+			RenderData: &nb.RenderData{Label: label, VisitedLabel: label, Style: 1},
+			Action: &nb.Action{
+				Type: 1, Data: data, Permission: perm,
+				UnsupportTips: "当前客户端不支持该按钮",
+			},
+		}
+	}
+
+	rows := make([]nb.Row, 0, 4)
+	for r := 0; r < rowsGrid; r++ {
+		row := nb.Row{}
+		for c := 0; c < cols; c++ {
+			name := cellName(r, c)
+			label := name
+			if selected[name] {
+				label = name + " ✓"
+			}
+			row.Buttons = append(row.Buttons, mk(label, "cell:"+name))
+		}
+		rows = append(rows, row)
+	}
+	rows = append(rows, nb.Row{Buttons: []nb.Button{
+		mk("换一题", "next"), mk("重置", "reset"), mk("提交", "submit"),
+	}})
+	return nb.Keyboard{Content: &nb.KeyboardContent{Rows: rows}}
+}
+
+// onInteraction 处理按钮点击。
+func (p *plugin) onInteraction(ctx *zero.Ctx) {
+	gid := ctx.Event.GroupID
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		return
+	}
+	hit, ok := bot.LastInteraction(gid)
+	if !ok {
+		return
+	}
+	key := sessionKey{gid: gid, uid: hit.UID}
+	p.mu.Lock()
+	s, ok := p.sessions[key]
+	p.mu.Unlock()
+	if !ok {
+		// 点击者不是被验证的人（或会话已结束）：静默忽略，避免干扰。
+		return
+	}
+	if s.expired() {
+		p.fail(ctx, s, "验证超时")
+		return
+	}
+
+	data := hit.Data
+	switch {
+	case strings.HasPrefix(data, "cell:"):
+		s.toggle(strings.TrimPrefix(data, "cell:"))
+
+	case data == "reset":
+		s.clear()
+		sendText(ctx, "已清空选择。")
+
+	case data == "next":
+		if left := s.bumpAttempt(); left < 0 {
+			p.fail(ctx, s, "更换次数已用完")
+			return
+		}
+		p.refresh(ctx, s, "已更换题目。")
+
+	case data == "submit":
+		p.judge(ctx, s)
+	}
+}
+
+// judge 判卷。
+func (p *plugin) judge(ctx *zero.Ctx, s *session) {
+	ch, selected, _, _ := s.snapshot()
+	ok := ch != nil && len(selected) == len(ch.Answer)
+	if ok {
+		for c := range ch.Answer {
+			if !selected[c] {
+				ok = false
+				break
+			}
+		}
+	}
+
+	if ok {
+		spent := int(time.Since(s.started).Seconds())
+		p.finish(s)
+		sendText(ctx, fmt.Sprintf("验证通过，用时 %d 秒。", spent))
+		return
+	}
+	if left := s.bumpAttempt(); left <= 0 {
+		p.fail(ctx, s, "验证失败")
+		return
+	} else {
+		p.refresh(ctx, s, fmt.Sprintf("答案不对。还剩 %d 次机会。", left))
+	}
+}
+
+// abortAndRetry 作废本次验证并安排稍后重发题面。
+//
+// 题面没发出去时不该让用户面对一个"没有题"的验证，也不该计一次错误；
+// 直接结束会话，等一会儿重新开始（最多 maxSendRetries 次）。
+func (p *plugin) abortAndRetry(ctx *zero.Ctx, s *session, reason string) {
+	key := s.key
+	p.finish(s)
+
+	p.mu.Lock()
+	p.sendFail[key]++
+	n := p.sendFail[key]
+	p.mu.Unlock()
+
+	if n > maxSendRetries {
+		p.mu.Lock()
+		delete(p.sendFail, key)
+		p.mu.Unlock()
+		sendText(ctx, fmt.Sprintf("%s，已重试 %d 次仍未成功，请管理员检查机器人权限后手动重新验证。", reason, n-1))
+		return
+	}
+	wait := retryDelay
+	sendText(ctx, fmt.Sprintf("%s，%s 后重新发送题面（第 %d/%d 次重试）。", reason, wait, n, maxSendRetries))
+	time.AfterFunc(wait, func() {
+		p.mu.Lock()
+		cur, ok := p.sessions[key]
+		if ok && cur != nil {
+			p.mu.Unlock()
+			return // 已经重新开始了
+		}
+		p.mu.Unlock()
+		p.start(ctx, key.uid, s.cfg, s.test)
+	})
+}
+
+// refresh 换一道新题。
+func (p *plugin) refresh(ctx *zero.Ctx, s *session, intro string) {
+	// p.rng 不是并发安全的：start 是持 p.mu 用的，这里必须一致，
+	// 否则并发点"换一题"会和入群同时抽题产生数据竞争。
+	p.mu.Lock()
+	ch := newChallenge(p.rng)
+	p.mu.Unlock()
+	s.reseed(ch)
+	if !p.sendChallenge(ctx, s, intro) {
+		p.abortAndRetry(ctx, s, "题面发送失败")
+	}
+}
+
+func (p *plugin) onTimeout(ctx *zero.Ctx, key sessionKey, want *session) {
+	p.mu.Lock()
+	cur, ok := p.sessions[key]
+	p.mu.Unlock()
+	// 同一个 (群, 用户) 可能已经重新入群开了新会话，或已被取消：
+	// 只有"还是当初那个会话"时才按超时处理，否则一律忽略。
+	if !ok || cur != want {
+		return
+	}
+	p.fail(ctx, want, "验证超时")
+}
+
+// cancel 取消某人的验证会话（对方在验证过程中退群时用）。
+//
+// 群里要能看到"这次验证为什么没了"，所以发一条提示；日志只留 Debug 级别的痕迹。
+func (p *plugin) cancel(ctx *zero.Ctx, gid, uid int64) {
+	key := sessionKey{gid: gid, uid: uid}
+	p.mu.Lock()
+	s, ok := p.sessions[key]
+	delete(p.sessions, key)
+	p.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.stopTimer()
+	logrus.Debugf("[joinverify] 验证对象退群，取消会话（gid=%d uid=%d）", gid, uid)
+
+	if ctx == nil {
+		return // 单测等无上下文场景
+	}
+	who := "验证对象"
+	if name := ctx.CardOrNickName(uid); name != "" {
+		who = name
+	}
+	sendText(ctx, who+"在验证期间退出了群聊，本次验证已自动取消。")
+}
+
+// fail 结束会话：非测试模式下把人踢出群。
+func (p *plugin) fail(ctx *zero.Ctx, s *session, reason string) {
+	p.finish(s)
+	gid, uid := s.key.gid, s.key.uid
+	if s.test {
+		sendText(ctx, reason+"。（测试模式，不踢人）")
+		return
+	}
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		return
+	}
+	gOID, ok1 := bot.IDs().OID(gid)
+	mOID, ok2 := bot.IDs().OID(uid)
+	if !ok1 || !ok2 {
+		sendText(ctx, reason+"，但拿不到成员的 OpenID，请管理员手动处理。")
+		return
+	}
+	if err := bot.KickMember(context.Background(), gOID, mOID); err != nil {
+		sendText(ctx, fmt.Sprintf("%s，自动移出失败：%v\n（若对方已自行退群，可忽略此提示）", reason, err))
+		return
+	}
+	sendText(ctx, reason+"，已移出群聊。")
+}
+
+func (p *plugin) finish(s *session) {
+	s.stopTimer()
+	p.mu.Lock()
+	delete(p.sessions, s.key)
+	p.mu.Unlock()
+}
+
+// ---- 小工具 ----
+
+// rowsGrid 是网格行数（3 行）。
+const rowsGrid = rows
+
+func reply(ctx *zero.Ctx, format string, args ...interface{}) {
+	ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(fmt.Sprintf(format, args...)))
+}
+
+// sendText 在群里发一段文字（主动消息：入群事件不能被动回复）。
+func sendText(ctx *zero.Ctx, text string) {
+	gid := ctx.Event.GroupID
+	if id := ctx.SendGroupMessage(gid, []message.Segment{message.Text(text)}); id == 0 {
+		logrus.Warnf("[joinverify] 文字消息发送失败（gid=%d，可能是本群不允许主动消息）", gid)
+	}
+}
+
+// proactiveAllowed 检查本群是否允许机器人主动发消息。
+//
+// 入群/退群事件不能用 event_id 被动回复（官方 40034027），所以验证题只能走主动消息，
+// 需要群主在机器人资料页打开「允许主动发送」。先查缓存，再问 bot_state。
+func proactiveAllowed(ctx *zero.Ctx, bot *nb.Bot, gid int64) bool {
+	oid, ok := bot.IDs().OID(gid)
+	if !ok {
+		return false
+	}
+	if bot.Caps().Proactive(nb.SceneGroup, oid) {
+		return true
+	}
+	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, err := bot.BotState(c, oid)
+	if err != nil {
+		logrus.Warnf("[joinverify] 查询 bot_state 失败（gid=%d）: %v", gid, err)
+		return false
+	}
+	return st.AllowProactiveMsg
+}

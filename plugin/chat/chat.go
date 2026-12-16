@@ -1,0 +1,122 @@
+// Package chat 基础反应 + 群空调，移植自 ZeroBot-Plugin/plugin/chat。
+//
+// 与上游的差异：
+//   - 去掉「戳一戳」：官方 QQ Bot API 没有 poke 事件，这条永远收不到；
+//   - 昵称取值抽成 botName()，READY 之前回调也有兜底。
+package chat
+
+import (
+	"math/rand"
+	"strconv"
+	"sync"
+
+	ctrl "github.com/FloatTech/zbpctrl"
+	"github.com/FloatTech/zbputils/control"
+	zero "github.com/wdvxdr1123/ZeroBot"
+	"github.com/wdvxdr1123/ZeroBot/message"
+
+	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
+)
+
+// aircon 是每群的空调状态。上游用的是裸 map（并发读写不安全），这里加锁。
+type aircon struct {
+	mu      sync.Mutex
+	temp    map[int64]int
+	running map[int64]bool
+}
+
+func (a *aircon) get(gid int64) (int, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.temp == nil {
+		a.temp = make(map[int64]int, 8)
+	}
+	if a.running == nil {
+		a.running = make(map[int64]bool, 8)
+	}
+	t, ok := a.temp[gid]
+	if !ok {
+		t = 26
+	}
+	return t, a.running[gid]
+}
+
+func (a *aircon) set(gid int64, temp int, running bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.temp == nil {
+		a.temp = make(map[int64]int, 8)
+	}
+	if a.running == nil {
+		a.running = make(map[int64]bool, 8)
+	}
+	a.temp[gid] = temp
+	a.running[gid] = running
+}
+
+func botName() string {
+	if len(zero.BotConfig.NickName) > 0 && zero.BotConfig.NickName[0] != "" {
+		return zero.BotConfig.NickName[0]
+	}
+	return "bot"
+}
+
+func init() {
+	var ac aircon
+	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
+		DisableOnDefault: false,
+		Brief:            "基础反应, 群空调",
+		Help: "- [@BOT]（无正文）\n" +
+			"- 空调开\n- 空调关\n- 群温度\n- 设置温度[正整数]\n",
+	})
+
+	// 被 @ 且没有正文
+	engine.OnFullMatch("", zero.OnlyToMe).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) {
+			name := botName()
+			ctx.SendChain(message.Text([]string{
+				name + "在此，有何贵干~",
+				"(っ●ω●)っ在~",
+				"这里是" + name + "(っ●ω●)っ",
+				name + "不在呢~",
+			}[rand.Intn(4)]))
+		})
+
+	// 群空调
+	engine.OnFullMatch("空调开", zero.OnlyGroup).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) {
+			t, _ := ac.get(ctx.Event.GroupID)
+			ac.set(ctx.Event.GroupID, t, true)
+			ctx.SendChain(message.Text("❄️哔~"))
+		})
+	engine.OnFullMatch("空调关", zero.OnlyGroup).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) {
+			ac.set(ctx.Event.GroupID, 26, false)
+			ctx.SendChain(message.Text("💤哔~"))
+		})
+	engine.OnRegex(`设置温度(\d+)`, zero.OnlyGroup).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) {
+			temp, err := strconv.Atoi(ctx.State["regex_matched"].([]string)[1])
+			if err != nil || temp < 0 || temp > 100 {
+				ctx.SendChain(message.Text("温度要在 0~100 之间"))
+				return
+			}
+			_, on := ac.get(ctx.Event.GroupID)
+			ac.set(ctx.Event.GroupID, temp, on)
+			ac.State(ctx, temp)
+		})
+	engine.OnFullMatch("群温度", zero.OnlyGroup).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) {
+			t, _ := ac.get(ctx.Event.GroupID)
+			ac.State(ctx, t)
+		})
+}
+
+// State 按开关状态回一句话。
+func (a *aircon) State(ctx *zero.Ctx, temp int) {
+	if _, on := a.get(ctx.Event.GroupID); on {
+		ctx.SendChain(message.Text("❄️风速中\n群温度 ", temp, "℃"))
+		return
+	}
+	ctx.SendChain(message.Text("💤\n群温度 ", temp, "℃"))
+}

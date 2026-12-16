@@ -1,0 +1,284 @@
+package nb_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	zero "github.com/wdvxdr1123/ZeroBot"
+	"github.com/wdvxdr1123/ZeroBot/message"
+
+	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/internal/fakeplatform"
+)
+
+// TestDirectUploadUsesBase64 covers the ≤5MB path: one request with file_data.
+func TestDirectUploadUsesBase64(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+
+	data := []byte("hello media")
+	fi, err := b.UploadBytes(context.Background(), nb.SceneGroup, "G1", "a.txt", data, 4)
+	if err != nil {
+		t.Fatalf("UploadBytes: %v", err)
+	}
+	if fi != "FILE_INFO_DIRECT" {
+		t.Fatalf("file_info = %q", fi)
+	}
+	var found bool
+	for _, r := range fp.Requests() {
+		if strings.HasSuffix(r.Path, "/files") {
+			found = true
+			var body struct {
+				FileData string `json:"file_data"`
+				FileName string `json:"file_name"`
+				FileType int    `json:"file_type"`
+			}
+			if err := json.Unmarshal(r.Body, &body); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			decoded, err := base64.StdEncoding.DecodeString(body.FileData)
+			if err != nil {
+				t.Fatalf("file_data must be base64: %v", err)
+			}
+			if string(decoded) != string(data) {
+				t.Fatalf("roundtrip mismatch: %q", decoded)
+			}
+			if body.FileName != "a.txt" || body.FileType != 4 {
+				t.Fatalf("bad metadata: %+v", body)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no /files request")
+	}
+}
+
+// TestChunkedUploadFourSteps covers the >5MB path: prepare → PUT ×N →
+// part_finish ×N → files{upload_id}.
+func TestChunkedUploadFourSteps(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+
+	data := make([]byte, 6<<20) // 6MB > 5MB direct limit
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	fi, err := b.UploadBytes(context.Background(), nb.SceneGroup, "G1", "big.bin", data, 4)
+	if err != nil {
+		t.Fatalf("UploadBytes: %v", err)
+	}
+	if fi != "FILE_INFO_CHUNKED" {
+		t.Fatalf("file_info = %q", fi)
+	}
+
+	paths := fp.Paths()
+	var prepares, puts, finishes, merges int
+	for _, p := range paths {
+		switch {
+		case strings.Contains(p, "/upload_prepare"):
+			prepares++
+		case strings.HasPrefix(p, "PUT /presigned/"):
+			puts++
+		case strings.Contains(p, "/upload_part_finish"):
+			finishes++
+		case strings.HasSuffix(p, "/files"):
+			merges++
+		}
+	}
+	if prepares != 1 {
+		t.Fatalf("upload_prepare calls = %d", prepares)
+	}
+	if puts != 3 || finishes != 3 {
+		t.Fatalf("parts put=%d finish=%d, want 3/3", puts, finishes)
+	}
+	if merges != 1 {
+		t.Fatalf("merge calls = %d", merges)
+	}
+
+	// prepare must carry the three checksums.
+	for _, r := range fp.Requests() {
+		if strings.HasSuffix(r.Path, "/upload_prepare") {
+			var body map[string]interface{}
+			_ = json.Unmarshal(r.Body, &body)
+			for _, k := range []string{"md5", "sha1", "md5_10m", "file_size", "file_name"} {
+				if body[k] == nil || body[k] == "" {
+					t.Fatalf("prepare missing %s: %v", k, body)
+				}
+			}
+			if body["file_size"] != "6291456" {
+				t.Fatalf("file_size = %v", body["file_size"])
+			}
+		}
+	}
+}
+
+// TestUploadDedupSkipsNetwork verifies the file_info cache.
+func TestUploadDedupSkipsNetwork(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	data := []byte("same bytes")
+	ctx := context.Background()
+	if _, err := b.UploadBytes(ctx, nb.SceneGroup, "G1", "x.bin", data, 4); err != nil {
+		t.Fatal(err)
+	}
+	before := fp.Count(func(r fakeplatform.Request) bool { return strings.HasSuffix(r.Path, "/files") })
+	if _, err := b.UploadBytes(ctx, nb.SceneGroup, "G1", "x.bin", data, 4); err != nil {
+		t.Fatal(err)
+	}
+	after := fp.Count(func(r fakeplatform.Request) bool { return strings.HasSuffix(r.Path, "/files") })
+	if after != before {
+		t.Fatalf("second upload hit the network: %d -> %d", before, after)
+	}
+}
+
+// TestSendImageUsesUpload ties segments to the upload pipeline.
+func TestSendImageUsesUpload(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	_ = b.Feed(fakeplatform.Event("G1", "U1", "hi", "MSG_IMG"))
+	drain(t, b)
+
+	img := base64.StdEncoding.EncodeToString([]byte("PNGDATA"))
+	if _, err := b.SendGroup(context.Background(), "G1", message.Message{message.Image("base64://" + img)}); err != nil {
+		t.Fatalf("send image: %v", err)
+	}
+	sent, ok := fp.WaitSend()
+	if !ok {
+		t.Fatal("nothing sent")
+	}
+	var body map[string]interface{}
+	_ = json.Unmarshal(sent.Body, &body)
+	if int(body["msg_type"].(float64)) != 7 {
+		t.Fatalf("msg_type = %v", body["msg_type"])
+	}
+	media := body["media"].(map[string]interface{})
+	if media["file_info"] != "FILE_INFO_DIRECT" {
+		t.Fatalf("media.file_info = %v", media["file_info"])
+	}
+}
+
+// TestArkSegment covers msg_type=3.
+func TestArkSegment(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	_ = b.Feed(fakeplatform.Event("G1", "U1", "hi", "MSG_ARK"))
+	drain(t, b)
+
+	seg := nb.ArkSegment(23, []nb.ArkKV{nb.ArkTextKV("#DESC#", "desc")})
+	if _, err := b.SendGroup(context.Background(), "G1", message.Message{seg}); err != nil {
+		t.Fatalf("send ark: %v", err)
+	}
+	sent, ok := fp.WaitSend()
+	if !ok {
+		t.Fatal("nothing sent")
+	}
+	var body map[string]interface{}
+	_ = json.Unmarshal(sent.Body, &body)
+	if int(body["msg_type"].(float64)) != 3 {
+		t.Fatalf("msg_type = %v", body["msg_type"])
+	}
+	ark := body["ark"].(map[string]interface{})
+	if int(ark["template_id"].(float64)) != 23 {
+		t.Fatalf("template_id = %v", ark["template_id"])
+	}
+}
+
+// TestEmbedSegment covers the channel embed payload.
+//
+// The channel endpoint has no msg_type: embed is a top-level field, so the old
+// "msg_type=4" expectation was wrong.
+func TestEmbedSegment(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+
+	resp, err := b.CallAPI(context.Background(), zeroReq("send_guild_channel_msg", map[string]interface{}{
+		"guild_id": "GUILD1", "channel_id": "CH1",
+		"message": message.Message{nb.EmbedSegment("标题", "提示", "字段1")},
+	}))
+	if err != nil {
+		t.Fatalf("send embed: %v", err)
+	}
+	if resp.RetCode != 0 {
+		t.Fatalf("retcode = %d", resp.RetCode)
+	}
+	sent, ok := fp.WaitSend()
+	if !ok {
+		t.Fatal("nothing sent")
+	}
+	var body map[string]interface{}
+	_ = json.Unmarshal(sent.Body, &body)
+	if _, has := body["msg_type"]; has {
+		t.Fatalf("channel payload must not contain msg_type: %v", body)
+	}
+	if body["embed"].(map[string]interface{})["title"] != "标题" {
+		t.Fatalf("embed = %v", body["embed"])
+	}
+}
+
+// TestStreamChunks verifies cumulative content and stream_msg_id propagation.
+func TestStreamChunks(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	_ = b.Feed(fakeplatform.C2CEvent("UO", "hi", "MSG_STREAM"))
+	drain(t, b)
+
+	ctx := context.Background()
+	s, err := b.NewStream(ctx, "UO")
+	if err != nil {
+		t.Fatalf("NewStream: %v", err)
+	}
+	if err := s.Append(ctx, " second"); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if err := s.Finish(ctx, " third"); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	var chunks []map[string]interface{}
+	for _, r := range fp.Requests() {
+		if strings.HasSuffix(r.Path, "/stream_messages") {
+			var body map[string]interface{}
+			_ = json.Unmarshal(r.Body, &body)
+			chunks = append(chunks, body)
+		}
+	}
+	if len(chunks) != 3 {
+		t.Fatalf("chunks = %d, want 3", len(chunks))
+	}
+	if int(chunks[0]["index"].(float64)) != 0 || int(chunks[2]["index"].(float64)) != 2 {
+		t.Fatalf("bad index sequence: %v", chunks)
+	}
+	if int(chunks[0]["input_state"].(float64)) != 1 {
+		t.Fatalf("first chunk state = %v", chunks[0]["input_state"])
+	}
+	if int(chunks[2]["input_state"].(float64)) != 10 {
+		t.Fatalf("last chunk state = %v", chunks[2]["input_state"])
+	}
+	if chunks[2]["content_raw"] != " second third" {
+		t.Fatalf("cumulative content = %q", chunks[2]["content_raw"])
+	}
+	if chunks[0]["stream_msg_id"] != nil {
+		t.Fatalf("first chunk must not carry stream_msg_id")
+	}
+	if chunks[1]["stream_msg_id"] != "stream_fake_1" || chunks[2]["stream_msg_id"] != "stream_fake_1" {
+		t.Fatalf("stream_msg_id not propagated: %v", chunks)
+	}
+	if chunks[0]["msg_id"] != "MSG_STREAM" {
+		t.Fatalf("passive credential not used: %v", chunks[0]["msg_id"])
+	}
+}
+
+// zeroReq builds a raw OneBot action for low-level assertions.
+func zeroReq(action string, params map[string]interface{}) zero.APIRequest {
+	return zero.APIRequest{Action: action, Params: zero.Params(params)}
+}

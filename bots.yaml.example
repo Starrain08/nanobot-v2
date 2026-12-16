@@ -1,0 +1,31 @@
+# nanobot-v2 配置示例：一个数组，每个元素是一个机器人实例。
+# 用法： nanobot -config bots.yaml
+
+- app_id: "102000001"
+  secret: "填入开放平台的 AppSecret"
+  # base_url 默认 https://api.bot.qq.com
+  # transport: ws | webhook | none
+  transport: ws
+  shard_index: 0
+  shard_count: 1
+  # 默认已包含 GUILDS | GUILD_MEMBERS | PUBLIC_GUILD_MESSAGES |
+  # DIRECT_MESSAGE | GROUP_AND_C2C_EVENT | INTERACTION | MESSAGE_AUDIT
+  # intents: 0
+  nick_name:
+    - nanobot
+  # 超管：填 openid（群内发 /我的ID 可查）。同一个 openid 在所有群和私聊里
+  # 都指向同一个人，所以一个条目即可覆盖全部场景。
+  super_openids:
+    - "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
+  data_dir: data/bot0
+  debug: false
+
+- app_id: "102000002"
+  secret: "另一个机器人"
+  transport: webhook
+  webhook:
+    addr: ":8080"
+    path: /qqbot
+  data_dir: data/bot1
+  # qqbot-media:// 素材库上限（平台默认 100）。撞上限时基座会自动淘汰最久未用的图片。
+  media_quota: 100
