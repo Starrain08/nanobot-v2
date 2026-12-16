@@ -166,20 +166,21 @@ func normalizeUnix(n int64) int64 {
 // MessageEvent is the shared body of GROUP_AT_MESSAGE_CREATE,
 // GROUP_MESSAGE_CREATE, C2C_MESSAGE_CREATE and the guild message events.
 type MessageEvent struct {
-	ID           string        `json:"id"`
-	Author       *User         `json:"author"`
-	Content      string        `json:"content"`
-	GroupOpenID  string        `json:"group_openid"`
-	GuildID      string        `json:"guild_id"`
-	ChannelID    string        `json:"channel_id"`
-	Timestamp    EventTime     `json:"timestamp"`
-	MessageType  int           `json:"message_type"`
-	MessageScene *MessageScene `json:"message_scene"`
-	Attachments  []Attachment  `json:"attachments"`
-	Mentions     []User        `json:"mentions"`
-	ArkData      interface{}   `json:"ark_data"`
-	MsgElements  []MsgElement  `json:"msg_elements"`
-	Member       *struct {
+	ID               string        `json:"id"`
+	Author           *User         `json:"author"`
+	Content          string        `json:"content"`
+	GroupOpenID      string        `json:"group_openid"`
+	UnionGroupOpenID string        `json:"union_group_openid"`
+	GuildID          string        `json:"guild_id"`
+	ChannelID        string        `json:"channel_id"`
+	Timestamp        EventTime     `json:"timestamp"`
+	MessageType      int           `json:"message_type"`
+	MessageScene     *MessageScene `json:"message_scene"`
+	Attachments      []Attachment  `json:"attachments"`
+	Mentions         []User        `json:"mentions"`
+	ArkData          interface{}   `json:"ark_data"`
+	MsgElements      []MsgElement  `json:"msg_elements"`
+	Member           *struct {
 		User *User `json:"user"`
 	} `json:"member"`
 }
@@ -282,10 +283,18 @@ type MediaInfo struct {
 	FileInfo string `json:"file_info,omitempty"`
 }
 
-// Card is the msg_type=8 rich card.
+// Card is the msg_type=8 图文卡片 (2026-10-28).
 type Card struct {
-	Type    string      `json:"type,omitempty"`
-	Content interface{} `json:"content,omitempty"`
+	Type    string       `json:"type,omitempty"`
+	Content *CardContent `json:"content,omitempty"`
+}
+
+// CardContent is the card body: all four fields are required by the platform.
+type CardContent struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	URL         string `json:"url"`
+	PicURL      string `json:"pic_url"`
 }
 
 // MessageReference quotes another message.
@@ -326,6 +335,24 @@ type BotPermissionItem struct {
 type BotPermissionChange struct {
 	Permission string `json:"permission"`
 	Enabled    bool   `json:"enabled"`
+}
+
+// GroupAnnouncement is one item of GET /v2/groups/{g}/announces.
+type GroupAnnouncement struct {
+	Content         string   `json:"content"`
+	PublishTime     string   `json:"publish_time"`
+	Pinned          bool     `json:"pinned"`
+	PublisherOpenID string   `json:"publisher_openid"`
+	PublisherName   string   `json:"publisher_name"`
+	ReadCount       int      `json:"read_count"`
+	Images          []string `json:"images"`
+	Type            string   `json:"type"`
+}
+
+// GroupAnnounceList is the paged announces response.
+type GroupAnnounceList struct {
+	Announces  []GroupAnnouncement `json:"announces"`
+	NextCursor string              `json:"next_cursor"`
 }
 
 // GroupBotState is GET /v2/groups/{g}/bot_state (whitelist).

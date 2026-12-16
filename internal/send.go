@@ -526,6 +526,12 @@ func (b *Bot) buildPost(ctx context.Context, scene Scene, target string, msg mes
 			if err := jsonUnmarshalString(seg.Data["data"], &emb); err == nil {
 				post.Embed = &emb
 			}
+		case "card":
+			var card Card
+			if err := jsonUnmarshalString(seg.Data["data"], &card); err != nil {
+				return nil, nil, fmt.Errorf("%w: bad card: %v", ErrUnsupported, err)
+			}
+			post.Card = &card
 		case "stream":
 			return nil, nil, fmt.Errorf("%w: use Bot.StreamSend for streaming", ErrUnsupported)
 		case "keyboard":
@@ -576,6 +582,11 @@ func (b *Bot) buildPost(ctx context.Context, scene Scene, target string, msg mes
 		post.MsgType = 4
 	case post.Markdown != nil:
 		post.MsgType = 2
+	case post.Card != nil:
+		if err := validateCard(post.Card); err != nil {
+			return nil, nil, err
+		}
+		post.MsgType = 8
 	case post.Media != nil:
 		post.MsgType = 7
 		// Content is kept here on purpose: send() splits "text + media" into two
@@ -600,6 +611,31 @@ func fileTypeOf(seg string) int {
 	default:
 		return 4
 	}
+}
+
+// validateCard 按官方图文卡片字段约束校验：title 1~50、description 1~200、
+// url/pic_url 必须 https 且 ≤1024 字符。
+func validateCard(c *Card) error {
+	if c == nil || c.Content == nil {
+		return fmt.Errorf("%w: card needs content", ErrUnsupported)
+	}
+	if c.Type == "" {
+		c.Type = "tuwen"
+	}
+	cc := c.Content
+	if n := len([]rune(cc.Title)); n < 1 || n > 50 {
+		return fmt.Errorf("%w: card title must be 1~50 chars (got %d)", ErrUnsupported, n)
+	}
+	if n := len([]rune(cc.Description)); n < 1 || n > 200 {
+		return fmt.Errorf("%w: card description must be 1~200 chars (got %d)", ErrUnsupported, n)
+	}
+	if !strings.HasPrefix(cc.URL, "https://") || len(cc.URL) > 1024 {
+		return fmt.Errorf("%w: card url must be https and <=1024 chars", ErrUnsupported)
+	}
+	if !strings.HasPrefix(cc.PicURL, "https://") || len(cc.PicURL) > 1024 {
+		return fmt.Errorf("%w: card pic_url must be https and <=1024 chars", ErrUnsupported)
+	}
+	return nil
 }
 
 // validateMarkdown enforces the platform rule that native content and a

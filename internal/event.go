@@ -311,9 +311,10 @@ func (b *Bot) onGuildMessageDelete(p *Payload) {
 
 func (b *Bot) onGroupLifecycle(p *Payload, notice string) {
 	var ev struct {
-		GroupOpenID    string    `json:"group_openid"`
-		OpMemberOpenID string    `json:"op_member_openid"`
-		Timestamp      EventTime `json:"timestamp"` // integer Unix seconds
+		GroupOpenID      string    `json:"group_openid"`
+		UnionGroupOpenID string    `json:"union_group_openid"`
+		OpMemberOpenID   string    `json:"op_member_openid"`
+		Timestamp        EventTime `json:"timestamp"` // integer Unix seconds
 	}
 	if !b.decode(p, &ev) {
 		return
@@ -325,13 +326,14 @@ func (b *Bot) onGroupLifecycle(p *Payload, notice string) {
 		uid = b.ids.IID("member", ev.OpMemberOpenID)
 	}
 	b.emit(map[string]interface{}{
-		"post_type":   "notice",
-		"notice_type": notice,
-		"time":        ev.Timestamp.Unix(),
-		"self_id":     b.selfID,
-		"group_id":    gid,
-		"user_id":     uid,
-		"operator_id": uid,
+		"post_type":          "notice",
+		"notice_type":        notice,
+		"time":               ev.Timestamp.Unix(),
+		"self_id":            b.selfID,
+		"group_id":           gid,
+		"union_group_openid": ev.UnionGroupOpenID,
+		"user_id":            uid,
+		"operator_id":        uid,
 	}, p)
 }
 
@@ -340,9 +342,10 @@ func (b *Bot) onGroupLifecycle(p *Payload, notice string) {
 // Body: {timestamp:int, group_openid:string, member_openid:string}
 func (b *Bot) onGroupMember(p *Payload, notice string) {
 	var ev struct {
-		GroupOpenID  string    `json:"group_openid"`
-		MemberOpenID string    `json:"member_openid"`
-		Timestamp    EventTime `json:"timestamp"`
+		GroupOpenID      string    `json:"group_openid"`
+		UnionGroupOpenID string    `json:"union_group_openid"`
+		MemberOpenID     string    `json:"member_openid"`
+		Timestamp        EventTime `json:"timestamp"`
 	}
 	if !b.decode(p, &ev) {
 		return
@@ -353,13 +356,14 @@ func (b *Bot) onGroupMember(p *Payload, notice string) {
 	uid := b.ids.IID("member", ev.MemberOpenID)
 	b.log.Infof("群成员变动事件 %s：group=%s member=%s", notice, ev.GroupOpenID, ev.MemberOpenID)
 	b.emit(map[string]interface{}{
-		"post_type":   "notice",
-		"notice_type": notice,
-		"time":        ev.Timestamp.Unix(),
-		"self_id":     b.selfID,
-		"group_id":    gid,
-		"user_id":     uid,
-		"operator_id": uid,
+		"post_type":          "notice",
+		"notice_type":        notice,
+		"time":               ev.Timestamp.Unix(),
+		"self_id":            b.selfID,
+		"group_id":           gid,
+		"union_group_openid": ev.UnionGroupOpenID,
+		"user_id":            uid,
+		"operator_id":        uid,
 	}, p)
 }
 
@@ -368,17 +372,18 @@ func (b *Bot) onGroupMember(p *Payload, notice string) {
 // zero.OnRequest.
 func (b *Bot) onJoinRequest(p *Payload) {
 	var ev struct {
-		GroupOpenID   string `json:"group_openid"`
-		JoinRequestID string `json:"join_request_id"`
-		RiskTips      string `json:"risk_tips"`
-		MemberOpenID  string `json:"member_openid"`
-		UnionOpenID   string `json:"union_openid"`
-		Username      string `json:"username"`
-		ApplyAt       string `json:"apply_at"` // RFC3339
-		ApplySource   string `json:"apply_source"`
-		InvitedBy     string `json:"invited_by"`
-		Bot           bool   `json:"bot"`
-		VerifyInfo    struct {
+		GroupOpenID      string `json:"group_openid"`
+		UnionGroupOpenID string `json:"union_group_openid"`
+		JoinRequestID    string `json:"join_request_id"`
+		RiskTips         string `json:"risk_tips"`
+		MemberOpenID     string `json:"member_openid"`
+		UnionOpenID      string `json:"union_openid"`
+		Username         string `json:"username"`
+		ApplyAt          string `json:"apply_at"` // RFC3339
+		ApplySource      string `json:"apply_source"`
+		InvitedBy        string `json:"invited_by"`
+		Bot              bool   `json:"bot"`
+		VerifyInfo       struct {
 			Method    string `json:"method"`
 			VerifyMsg string `json:"verify_message"`
 		} `json:"verify_info"`
@@ -399,21 +404,22 @@ func (b *Bot) onJoinRequest(p *Payload) {
 		comment = ev.Username
 	}
 	b.emit(map[string]interface{}{
-		"post_type":    "request",
-		"request_type": "group",
-		"time":         parseTS(ev.ApplyAt),
-		"self_id":      b.selfID,
-		"group_id":     gid,
-		"user_id":      uid,
-		"flag":         ev.JoinRequestID,
-		"comment":      comment,
-		"sub_type":     "add",
-		"username":     ev.Username,
-		"apply_source": ev.ApplySource,
-		"invited_by":   ev.InvitedBy,
-		"risk_tips":    ev.RiskTips,
-		"union_openid": ev.UnionOpenID,
-		"is_bot":       ev.Bot,
+		"post_type":          "request",
+		"request_type":       "group",
+		"time":               parseTS(ev.ApplyAt),
+		"self_id":            b.selfID,
+		"group_id":           gid,
+		"user_id":            uid,
+		"flag":               ev.JoinRequestID,
+		"comment":            comment,
+		"sub_type":           "add",
+		"username":           ev.Username,
+		"apply_source":       ev.ApplySource,
+		"invited_by":         ev.InvitedBy,
+		"risk_tips":          ev.RiskTips,
+		"union_openid":       ev.UnionOpenID,
+		"union_group_openid": ev.UnionGroupOpenID,
+		"is_bot":             ev.Bot,
 	}, p)
 }
 

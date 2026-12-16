@@ -285,16 +285,45 @@ func (p *Platform) group(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodDelete:
 		w.WriteHeader(http.StatusOK)
 
+	case strings.HasSuffix(path, "/announces"):
+		cur := r.URL.Query().Get("cursor")
+		if cur == "" {
+			writeJSON(w, map[string]interface{}{
+				"announces": []map[string]interface{}{
+					{"content": "入群须知测试", "publish_time": "2026-12-03T16:20:34+08:00", "pinned": false,
+						"publisher_openid": "PUB1", "publisher_name": "管理员", "read_count": 0, "images": []string{}, "type": "instruction"},
+					{"content": "公告测试", "publish_time": "2026-12-03T16:31:08+08:00", "pinned": true,
+						"publisher_openid": "PUB1", "publisher_name": "管理员", "read_count": 2,
+						"images": []string{"https://example.invalid/a.png"}, "type": "announcement"},
+				},
+				"next_cursor": "CUR2",
+			})
+			return
+		}
+		writeJSON(w, map[string]interface{}{
+			"announces": []map[string]interface{}{
+				{"content": "旧公告", "publish_time": "2026-12-01T10:00:00+08:00", "pinned": false,
+					"publisher_openid": "PUB1", "publisher_name": "管理员", "read_count": 1, "images": []string{}, "type": "announcement"},
+			},
+			"next_cursor": "",
+		})
+
 	case strings.HasSuffix(path, "/info"):
 		writeJSON(w, map[string]interface{}{
 			"group_openid": "G_OPENID_TEST", "group_name": "测试群",
 			"group_member_num": 3, "group_tags": []string{}, "group_class_text": "",
+			"union_group_openid": "UG_TEST", "owner_openid": "OWNER_TEST", "owner_union_openid": "UOWNER_TEST",
 		})
 
 	case strings.HasSuffix(path, "/bot_state"):
 		writeJSON(w, map[string]interface{}{
 			"member_openid": "BOT_OPENID", "allow_proactive_msg": !p.DenyProactive,
 			"recv_msg_setting": "all", "member_role": "admin",
+			"admin_permissions": []map[string]interface{}{
+				{"permission": "remove_member", "group_authorized": true},
+				{"permission": "recall_others_message", "group_authorized": true},
+				{"permission": "at_all_members", "group_authorized": false},
+			},
 		})
 
 	case strings.HasSuffix(path, "/members"):

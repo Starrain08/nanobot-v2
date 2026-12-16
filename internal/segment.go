@@ -10,6 +10,16 @@ import (
 
 // Markdown builds a msg_type=2 segment. Group chats can receive markdown, C2C
 // can only send it.
+// CardSegment builds a msg_type=8 图文卡片 message (passive reply only).
+//
+// title 1~50 字、description 1~200 字、url/pic_url 必须 https 且 ≤1024 字符。
+func CardSegment(title, description, link, picURL string) message.Segment {
+	raw, _ := json.Marshal(Card{Type: "tuwen", Content: &CardContent{
+		Title: title, Description: description, URL: link, PicURL: picURL,
+	}})
+	return message.Segment{Type: "card", Data: map[string]string{"data": string(raw)}}
+}
+
 func MarkdownSegment(content string) message.Segment {
 	return message.Segment{Type: "markdown", Data: map[string]string{"content": content}}
 }

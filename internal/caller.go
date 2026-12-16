@@ -154,7 +154,32 @@ func (b *Bot) dispatch(ctx context.Context, action string, p zero.Params) (zero.
 		return okData(map[string]interface{}{
 			"group_id": gid, "group_name": info.GroupName,
 			"member_count": info.GroupMemberNum, "max_member_count": info.GroupMemberNum,
+			"union_group_openid": info.UnionGroupOpenID,
+			"owner_openid":       info.OwnerOpenID,
+			"owner_union_openid": info.OwnerUnionOpenID,
 		}), nil
+
+	case "get_group_announces":
+		gid := asInt64(p["group_id"])
+		oid, ok := b.ids.OID(gid)
+		if !ok {
+			return failResp(1404, "unknown group_id"), fmt.Errorf("unknown group_id %d", gid)
+		}
+		cursor := asString(p["cursor"])
+		limit := int(asInt64(p["limit"]))
+		list, err := b.GroupAnnounces(ctx, oid, cursor, limit)
+		if err != nil {
+			return failResp(errCodeOf(err), err.Error()), err
+		}
+		out := make([]map[string]interface{}, 0, len(list.Announces))
+		for _, a := range list.Announces {
+			out = append(out, map[string]interface{}{
+				"content": a.Content, "publish_time": a.PublishTime, "pinned": a.Pinned,
+				"publisher_openid": a.PublisherOpenID, "publisher_name": a.PublisherName,
+				"read_count": a.ReadCount, "images": a.Images, "type": a.Type,
+			})
+		}
+		return okData(map[string]interface{}{"announces": out, "next_cursor": list.NextCursor}), nil
 
 	case "get_group_member_info":
 		gid := asInt64(p["group_id"])
@@ -323,6 +348,7 @@ func (b *Bot) dispatch(ctx context.Context, action string, p zero.Params) (zero.
 //
 //	40012010 应用无接口访问权限
 //	11253    应用无接口访问权限（部分接口用这个码）
+//
 // recallErrText 把撤回接口的错误码映射成可读原因（2026-11-27 起平台区分
 // 40064009 已被其他成员撤回 / 40064010 已被本机器人撤回）。
 func recallErrText(err error) string {

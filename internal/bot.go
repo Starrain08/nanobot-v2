@@ -962,6 +962,26 @@ func (b *Bot) GroupInfo(ctx context.Context, groupOID string) (*GroupInfo, error
 	return &out, nil
 }
 
+// GroupAnnounces pages through the group's announcements and join instructions.
+func (b *Bot) GroupAnnounces(ctx context.Context, groupOID, cursor string, limit int) (*GroupAnnounceList, error) {
+	q := url.Values{}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v2/groups/" + groupOID + "/announces"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	var out GroupAnnounceList
+	if err := b.api.Do(ctx, "GET", path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // BotState fetches receive-scope and proactive-push grants (whitelisted).
 func (b *Bot) BotState(ctx context.Context, groupOID string) (*GroupBotState, error) {
 	var out GroupBotState
