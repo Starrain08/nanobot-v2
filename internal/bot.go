@@ -82,6 +82,7 @@ type Bot struct {
 	roster      sync.Map     // gid → *groupRoster
 	memberCap   sync.Map     // gid → memberListCap
 	stateProbe  sync.Map     // gid → time.Time（上次 bot_state 探测失败时间）
+	recent      sync.Map     // gid → *recentGroup（最近消息索引：REFIDX ↔ 消息 ID）
 	rosterPath  string       // 旧版 roster.json，仅用于一次性导入
 	rosterDB    *rosterStore // SQLite 存储（nil 时退化为纯内存）
 	rosterMu    sync.Mutex

@@ -276,7 +276,8 @@ func (p *Platform) group(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		writeJSON(w, map[string]interface{}{"id": p.ReplyID, "timestamp": "2026-11-12T18:00:00+08:00"})
+		writeJSON(w, map[string]interface{}{"id": p.ReplyID, "timestamp": "2026-11-12T18:00:00+08:00",
+			"ext_info": map[string]interface{}{"ref_idx": "REFIDX_OUT"}})
 		select {
 		case p.Sent <- rec:
 		default:

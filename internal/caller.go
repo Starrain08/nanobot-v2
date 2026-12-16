@@ -109,26 +109,35 @@ func (b *Bot) dispatch(ctx context.Context, action string, p zero.Params) (zero.
 		if !ok {
 			return failResp(1404, "unknown message_id"), fmt.Errorf("unknown message_id %d", mid)
 		}
-		route, ok := b.routeOf(mid)
+		rt, ok := b.routeOf(mid)
+		if !ok && p["group_id"] != nil {
+			// 路由表过期/被裁时，允许调用方显式给群，避免长消息流下无法撤回。
+			if gid := asInt64(p["group_id"]); gid > 0 {
+				if goid, ok2 := b.ids.OID(gid); ok2 {
+					rt = route{Scene: SceneGroup, Target: goid}
+					ok = true
+				}
+			}
+		}
 		if !ok {
 			return failResp(1404, "message route expired"), fmt.Errorf("message route expired")
 		}
 		path := ""
-		switch route.Scene {
+		switch rt.Scene {
 		case SceneGroup:
-			path = "/v2/groups/" + route.Target + "/messages/" + oid
+			path = "/v2/groups/" + rt.Target + "/messages/" + oid
 		case SceneC2C:
-			path = "/v2/users/" + route.Target + "/messages/" + oid
+			path = "/v2/users/" + rt.Target + "/messages/" + oid
 		default:
-			return failResp(1404, "unsupported scene"), fmt.Errorf("unsupported scene %s", route.Scene)
+			return failResp(1404, "unsupported scene"), fmt.Errorf("unsupported scene %s", rt.Scene)
 		}
 		// 撤回没有对应的事件推送（官方只提供撤回接口），所以在这里用 WARN 记一笔，
 		// 便于回答"这条消息是不是被撤回了"。
-		target := route.Target
-		if route.Scene == SceneGroup {
+		target := rt.Target
+		if rt.Scene == SceneGroup {
 			target = fmt.Sprintf("%s(gid=%d)", target, b.ids.IID("group", target))
 		}
-		b.log.Warnf("[撤回] %s 消息 msg_id=%s target=%s", route.Scene, oid, target)
+		b.log.Warnf("[撤回] %s 消息 msg_id=%s target=%s", rt.Scene, oid, target)
 		if err := b.api.Do(ctx, "DELETE", path, nil, nil); err != nil {
 			return failResp(1200, recallErrText(err)), err
 		}

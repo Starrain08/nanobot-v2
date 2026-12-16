@@ -304,8 +304,15 @@ type MessageReference struct {
 
 // SentMessage is the response of a successful send.
 type SentMessage struct {
-	ID        string `json:"id"`
-	Timestamp string `json:"timestamp"`
+	ID        string          `json:"id"`
+	Timestamp string          `json:"timestamp"`
+	ExtInfo   *MessageExtInfo `json:"ext_info,omitempty"`
+}
+
+// MessageExtInfo is the send-response extension: ref_idx is the REFIDX of the
+// sent message, used later to match quotes of bot-sent messages.
+type MessageExtInfo struct {
+	RefIdx string `json:"ref_idx"`
 }
 
 // ---------------------------------------------------------------------------

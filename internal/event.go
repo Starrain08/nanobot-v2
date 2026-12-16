@@ -126,20 +126,60 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 		segs = append([]message.Segment{{Type: "at", Data: map[string]string{"qq": itoa64(b.selfID)}}}, segs...)
 	}
 	segs = append(segs, b.attachmentSegments(ev.Attachments)...)
-	if ev.MessageType == 103 && len(ev.MsgElements) > 0 {
-		// 引用消息：把被引用的内容**追加到末尾**。
-		//
-		// 绝不能插到 segs[0]：ZeroBot 的 PrefixRule/CommandRule 只看 Message[0]，
-		// 插到最前会让"引用一条消息再发指令"全部失效（签到、抽卡、所有前缀插件）。
-		var quoted strings.Builder
-		for _, e := range ev.MsgElements {
-			quoted.WriteString(e.Content)
+	quoteExt := parseSceneExt(ev.MessageScene)
+	refIdx := quoteExt["ref_msg_idx"]
+	quoteText, quoteAuthor := "", ""
+	if len(ev.MsgElements) > 0 {
+		el, ok := findMsgElement(ev.MsgElements, refIdx)
+		if !ok {
+			el, ok = ev.MsgElements[0], true
 		}
-		// 引用内容先去掉 <@openid>/<emoji:id> 标记，避免把 openid 泄漏给插件
-		if q := rawText(quoted.String()); q != "" {
-			segs = append(segs, message.Text("[引用] "+q+"\n"))
+		if ok {
+			if el.Author != nil {
+				quoteAuthor = el.Author.MemberOpenID
+				if quoteAuthor == "" {
+					quoteAuthor = el.Author.ID
+				}
+			}
+			var quoted strings.Builder
+			for _, e := range ev.MsgElements {
+				quoted.WriteString(e.Content)
+			}
+			// 引用内容先去掉 <@openid>/<emoji:id> 标记，避免把 openid 泄漏给插件
+			quoteText = rawText(quoted.String())
 		}
 	}
+	// 结构化引用段：把引用索引解析回可撤回的真实消息。
+	// 追加在末尾，不影响 Message[0] 的指令匹配；紧接着再追加原有的
+	// "[引用] 正文" 文本段，保证"引用摘要在最后"的既有可见约定不变。
+	quoteSummary := ""
+	if ev.MessageType == 103 && quoteText != "" {
+		quoteSummary = "[引用] " + quoteText + "\n"
+	}
+	if ev.MessageType == 103 || refIdx != "" || len(ev.MsgElements) > 0 {
+		data := map[string]string{"resolved": "0"}
+		if target, ok := b.resolveQuotedMessage(gid, refIdx, quoteAuthor, quoteText); ok {
+			data = map[string]string{
+				"resolved": "1",
+				"id":       itoa64(target.MID),
+				"msg_id":   target.OID,
+				"author":   target.AuthorOID,
+				"time":     strconv.FormatInt(target.At.Unix(), 10),
+			}
+		}
+		segs = append(segs, message.Segment{Type: "quoted", Data: data})
+	}
+	if quoteSummary != "" {
+		segs = append(segs, message.Segment{Type: "text", Data: map[string]string{
+			"text": quoteSummary, "quote_summary": "1",
+		}})
+	}
+	// 记进最近消息索引，供之后被引用时反查真实消息 ID。
+	b.rememberRecentMessage(gid, recentMsg{
+		MID: mid, OID: ev.ID, RefIdx: quoteExt["msg_idx"],
+		AuthorOID: userOID, Author: senderNickname(ev.Author.Username, ev.Author.MemberNickname),
+		Text: rawText(ev.Content), At: time.Now(),
+	})
 
 	b.rememberPerson(gid, uid, ev.Author.Username, ev.Author.MemberNickname,
 		roleOf(ev.Author.MemberRole), ev.Author.Avatar)

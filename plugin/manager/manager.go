@@ -24,6 +24,7 @@ import (
 	"github.com/FloatTech/zbputils/ctxext"
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	"github.com/FloatTech/NanoBot/v2/plugin/manager/timer"
 )
 
@@ -32,6 +33,7 @@ const (
 		"- 禁言@QQ 1分钟\n" +
 		"- 解除禁言 @QQ\n" +
 		"- 我要自闭 1分钟\n" +
+		"- 对信息回复: 撤回\n" +
 
 		"- 踢出群聊@QQ\n" +
 		"- 私聊转发 0000 XXX\n" +
@@ -70,6 +72,10 @@ func needDB(ctx *zero.Ctx) bool {
 }
 
 func init() { // 插件主体
+	// 需要先看到群里全部消息才能拿到被引用消息的真实 message_id。
+	// 接入 guard 前置检查：未开启全量消息时统一提示，不让撤回逻辑误执行。
+	guard.RequireRecvAll(`撤回\s*\[引用`)
+
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
 		DisableOnDefault:  false,
 		Brief:             "群管插件",
@@ -188,7 +194,40 @@ func init() { // 插件主体
 			)
 			ctx.SendChain(message.Text("那我就不手下留情了~"))
 		})
-		// 私聊转发
+	// 撤回
+	// 群聊中直接回复消息结尾带上撤回（与上游 ZeroBot-Plugin 行为一致）
+	engine.On("message", zero.OnlyGroup, zero.AdminPermission, func(ctx *zero.Ctx) bool {
+		return isRecallReply(ctx)
+	}).SetBlock(true).Handle(func(ctx *zero.Ctx) {
+		q := quotedSegment(ctx)
+		if q == nil {
+			return
+		}
+		if q.Data["resolved"] != "1" {
+			ctx.SendChain(message.Reply(ctx.Event.MessageID),
+				message.Text("撤回失败：找不到被引用消息的 ID，请确认群已开启「接收所有消息」或该消息未被机器人看到。"))
+			return
+		}
+		if ts, err := strconv.ParseInt(q.Data["time"], 10, 64); err == nil && ts > 0 &&
+			time.Since(time.Unix(ts, 0)) > 2*time.Minute {
+			ctx.SendChain(message.Reply(ctx.Event.MessageID),
+				message.Text("撤回失败：已超出消息撤回时限（发送超过 2 分钟）"))
+			return
+		}
+		mid, err := strconv.ParseInt(q.Data["id"], 10, 64)
+		if err != nil {
+			return
+		}
+		rsp := ctx.CallAction("delete_msg", zero.Params{"message_id": mid, "group_id": ctx.Event.GroupID})
+		if rsp.RetCode != 0 {
+			msg := rsp.Wording
+			if msg == "" {
+				msg = rsp.Message
+			}
+			ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text("撤回失败："+msg))
+		}
+	})
+	// 私聊转发
 	engine.OnRegex(`^私聊转发.*?(\d+)\s(.*)`, zero.SuperUserPermission).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
 			// 对CQ码进行反转义
@@ -548,4 +587,29 @@ func proactiveAllowed(ctx *zero.Ctx) bool {
 		return false
 	}
 	return st.AllowProactiveMsg
+}
+
+// quotedSegment 返回基座追加的结构化引用段（引用解析结果）。
+func quotedSegment(ctx *zero.Ctx) *message.Segment {
+	for i := range ctx.Event.Message {
+		if ctx.Event.Message[i].Type == "quoted" {
+			return &ctx.Event.Message[i]
+		}
+	}
+	return nil
+}
+
+// isRecallReply: 带引用、且用户正文（排除追加的引用摘要）以「撤回」结尾。
+func isRecallReply(ctx *zero.Ctx) bool {
+	if quotedSegment(ctx) == nil {
+		return false
+	}
+	var text strings.Builder
+	for _, seg := range ctx.Event.Message {
+		if seg.Type != "text" || seg.Data["quote_summary"] == "1" {
+			continue
+		}
+		text.WriteString(seg.Data["text"])
+	}
+	return strings.HasSuffix(strings.TrimSpace(text.String()), "撤回")
 }

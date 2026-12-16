@@ -760,7 +760,7 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 					// 事件回复跟它无关，改成 1 反而会让之后的 msg_id 回复撞车。
 					post.MsgSeq = b.nextEventSeq(post.EventID)
 					if s2, e := b.post(ctx, scene, target, post); e == nil {
-						return b.accept(scene, target, s2), nil
+						return b.accept(scene, target, s2, post), nil
 					}
 					return 0, err
 				case 40034006, 1100100, 1100101:
@@ -773,14 +773,14 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 					post.EventID = ""
 					post.MsgSeq = 0
 					if s2, e := b.post(ctx, scene, target, post); e == nil {
-						return b.accept(scene, target, s2), nil
+						return b.accept(scene, target, s2, post), nil
 					}
 					return 0, fmt.Errorf("%w: 该事件不支持用 event_id 被动回复: %v", ErrUnsupported, err)
 				}
 			}
 			return 0, err
 		}
-		return b.accept(scene, target, sent), nil
+		return b.accept(scene, target, sent, post), nil
 	}
 	if hasTicket {
 		// A reply quoting the trigger is already expressed by msg_id.
@@ -804,7 +804,7 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 					idle.Round(time.Second), t.MsgID)
 			}
 		}
-		return b.accept(scene, target, sent), nil
+		return b.accept(scene, target, sent, post), nil
 	}
 
 	// The request never reached the platform: give the passive slot back.
@@ -828,7 +828,7 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 		post.MsgID = t.MsgID
 		post.MsgSeq = next
 		if s2, e := b.post(ctx, scene, target, post); e == nil {
-			return b.accept(scene, target, s2), nil
+			return b.accept(scene, target, s2, post), nil
 		}
 		return 0, err
 
@@ -842,7 +842,7 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 		if e != nil {
 			return 0, e
 		}
-		return b.accept(scene, target, s2), nil
+		return b.accept(scene, target, s2, post), nil
 
 	case 40034006, 1100100, 1100101: // safety filter: do not retry
 		return 0, fmt.Errorf("%w: %v", ErrContentRejected, err)
@@ -858,7 +858,7 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 			post.MsgID, post.MsgSeq = t.MsgID, next
 		}
 		if s2, e := b.post(ctx, scene, target, post); e == nil {
-			return b.accept(scene, target, s2), nil
+			return b.accept(scene, target, s2, post), nil
 		}
 		return 0, err
 
@@ -870,10 +870,27 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 }
 
 // accept registers a successfully sent message.
-func (b *Bot) accept(scene Scene, target string, sent *SentMessage) int64 {
+func (b *Bot) accept(scene Scene, target string, sent *SentMessage, post ...*MessagePost) int64 {
 	id := b.ids.PutMsg(sent.ID)
 	b.rememberRoute(id, scene, target)
 	b.rememberGroupIfAny(scene, target)
+	if scene == SceneGroup {
+		gid := b.ids.IID("group", target)
+		var text, refIdx string
+		if len(post) > 0 && post[0] != nil {
+			text = post[0].Content
+			if post[0].Markdown != nil && text == "" {
+				text = post[0].Markdown.Content
+			}
+		}
+		if sent.ExtInfo != nil {
+			refIdx = sent.ExtInfo.RefIdx
+		}
+		b.rememberRecentMessage(gid, recentMsg{
+			MID: id, OID: sent.ID, RefIdx: refIdx, AuthorOID: "bot", Author: b.Nick(),
+			Text: rawText(text), At: time.Now(),
+		})
+	}
 	return id
 }
 
