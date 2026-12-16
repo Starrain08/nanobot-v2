@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,7 +128,15 @@ func TestPassiveWindowExhaustion(t *testing.T) {
 	drain(t, b)
 
 	ctx := context.Background()
-	// Group window allows 5 replies.
+	// 本地票据按官方上界 50 预留；真实的 5 次限制由服务端 40034128 判定。
+	fp.SendInterceptor = func(n int, _ fakeplatform.Request) *fakeplatform.SendResult {
+		if n >= 6 {
+			return &fakeplatform.SendResult{Status: 200, Body: map[string]interface{}{
+				"err_code": 40034128, "message": "被动回复时间或者次数超过限制",
+			}}
+		}
+		return nil
+	}
 	for i := 0; i < 5; i++ {
 		if _, err := b.SendGroup(ctx, "G2", message.Message{message.Text("x")}); err != nil {
 			t.Fatalf("send %d: %v", i, err)
@@ -135,7 +144,7 @@ func TestPassiveWindowExhaustion(t *testing.T) {
 	}
 	if _, err := b.SendGroup(ctx, "G2", message.Message{message.Text("x")}); err == nil {
 		t.Fatalf("6th send should fail: %v", err)
-	} else if !strings.Contains(err.Error(), "no passive reply window") {
+	} else if !errors.Is(err, nb.ErrNoReplyWindow) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

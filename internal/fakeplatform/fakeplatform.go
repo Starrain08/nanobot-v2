@@ -398,7 +398,21 @@ func (p *Platform) user(w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
 		rec := Request{Method: r.Method, Path: r.URL.Path, Body: body}
-		writeJSON(w, map[string]interface{}{"id": p.ReplyID})
+		p.mu.Lock()
+		p.sendAttempts++
+		n := p.sendAttempts
+		hook := p.SendInterceptor
+		p.mu.Unlock()
+		if hook != nil {
+			if res := hook(n, rec); res != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(res.Status)
+				_ = json.NewEncoder(w).Encode(res.Body)
+				return
+			}
+		}
+		writeJSON(w, map[string]interface{}{"id": p.ReplyID, "timestamp": "2026-11-12T18:00:00+08:00",
+			"ext_info": map[string]interface{}{"ref_idx": "REFIDX_OUT"}})
 		select {
 		case p.Sent <- rec:
 		default:

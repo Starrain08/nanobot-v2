@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/wdvxdr1123/ZeroBot/message"
+
+	"github.com/FloatTech/NanoBot/v2/internal/fakeplatform"
 )
 
 // 按钮回调这类事件：普通 SendGroup 会自动带上 event_id。
@@ -86,8 +88,9 @@ func TestGroupPassiveTTLIs60Minutes(t *testing.T) {
 	}
 }
 
-// 机器人是群管理员时，每条消息的被动回复上限是 50 次（否则 5 次）。
-func TestAdminQuotaIs50(t *testing.T) {
+// 本地票据按官方上界 50 预留序号（不按 bot_state 的 admin 推断 5/50），
+// 第 51 条本地拒绝。
+func TestGroupTicketLocalUpperBound50(t *testing.T) {
 	b, _ := newTestBot(t)
 	gid := b.IDs().IID("group", "G_QUOTA")
 	b.rememberGroup(gid, "G_QUOTA")
@@ -108,13 +111,35 @@ func TestAdminQuotaIs50(t *testing.T) {
 		t.Fatalf("feed: %v", err)
 	}
 
-	// 连发 6 条：普通机器人第 6 条会失败，管理员应当还能发。
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 50; i++ {
 		if _, err := b.SendGroup(context.Background(), "G_QUOTA", message.Message{
 			message.Text("x"),
 		}); err != nil {
-			t.Fatalf("第 %d 条回复失败（管理员应有 50 次）: %v", i+1, err)
+			t.Fatalf("第 %d 条回复失败（本地上限应为 50）: %v", i+1, err)
 		}
+	}
+	if _, err := b.SendGroup(context.Background(), "G_QUOTA", message.Message{message.Text("x")}); !errors.Is(err, ErrNoReplyWindow) {
+		t.Fatalf("第 51 条应返回 ErrNoReplyWindow，得到 %v", err)
+	}
+}
+
+// 平台返回 40034128（实际 5 次上限）时直接返回 ErrNoReplyWindow，
+// 即使群允许主动消息也不能静默改发主动消息（实测：bot 为 admin 仍可能是 5 次）。
+func TestQuotaExceededDoesNotFallBackToActive(t *testing.T) {
+	b, fp := newTestBot(t)
+	_ = b.Feed(fakeplatform.Event("G_QEX", "U_Q", "hi", "MSG_QEX"))
+	b.Caps().SetProactive(SceneGroup, "G_QEX", true)
+	fp.SendInterceptor = func(n int, _ fakeplatform.Request) *fakeplatform.SendResult {
+		return &fakeplatform.SendResult{Status: 200, Body: map[string]interface{}{
+			"err_code": 40034128, "message": "被动回复时间或者次数超过限制",
+		}}
+	}
+	_, err := b.SendGroup(context.Background(), "G_QEX", message.Message{message.Text("x")})
+	if !errors.Is(err, ErrNoReplyWindow) {
+		t.Fatalf("err = %v, want ErrNoReplyWindow", err)
+	}
+	if n := len(sendBodies(t, fp)); n != 1 {
+		t.Fatalf("requests = %d, want 1 (no active fallback)", n)
 	}
 }
 

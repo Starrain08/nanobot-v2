@@ -43,12 +43,29 @@ var ErrUnsupported = errors.New("nb: unsupported on qq-official")
 // Retrying the same text is pointless.
 var ErrContentRejected = errors.New("nb: content rejected by platform")
 
+// ErrNotFriend means the target user has not added the bot as a friend
+// (official error 40054004/40054006).
+var ErrNotFriend = errors.New("nb: target user is not a friend of the bot")
+
+// ErrInvalidC2CTarget means msg_id/user_openid mismatch (official 40034024).
+var ErrInvalidC2CTarget = errors.New("nb: invalid user_openid for this message")
+
+// ErrNotGroupMessage means SendC2CByGroupMsg was given a non-group message id
+// or a message without a usable group ticket.
+var ErrNotGroupMessage = errors.New("nb: not a usable group message")
+
 // Ticket is one usable passive-reply credential (msg_id + used msg_seq).
 type Ticket struct {
+	SelfID int64
 	MsgID  string
 	Seq    int
 	Limit  int
 	Expire time.Time
+	// OriginScene/OriginTarget 记录票据对应的会话；SenderOID 是群消息发送者的
+	// openid（官方 20261117：群 msg_id 可用于私聊回复发送者）。
+	OriginScene  Scene
+	OriginTarget string
+	SenderOID    string
 	// RecvAt 是这条入站消息到达的时刻，用来算"首条回复耗时"。
 	RecvAt time.Time
 	// Idle 是这条消息来之前，本会话沉默了多久（首次/长待机后的指令才关心）。
@@ -86,7 +103,7 @@ func NewWindow() *Window {
 }
 
 // Touch records a fresh inbound message as the current reply target.
-func (w *Window) Touch(selfID int64, scene Scene, target, msgID string, limit int, ttl time.Duration) *Ticket {
+func (w *Window) Touch(selfID int64, scene Scene, target, msgID string, limit int, ttl time.Duration, senderOID ...string) *Ticket {
 	if target == "" || msgID == "" {
 		return nil
 	}
@@ -94,10 +111,16 @@ func (w *Window) Touch(selfID int64, scene Scene, target, msgID string, limit in
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	t := &Ticket{
-		MsgID:  msgID,
-		Limit:  limit,
-		Expire: now.Add(ttl),
-		RecvAt: now,
+		SelfID:       selfID,
+		MsgID:        msgID,
+		Limit:        limit,
+		Expire:       now.Add(ttl),
+		RecvAt:       now,
+		OriginScene:  scene,
+		OriginTarget: target,
+	}
+	if len(senderOID) > 0 {
+		t.SenderOID = senderOID[0]
 	}
 	key := wkey(selfID, scene, target)
 	if prev, ok := w.last[key]; ok && !prev.IsZero() {
@@ -170,6 +193,69 @@ func (w *Window) NextFor(selfID int64, scene Scene, target, replyTo string) (*Ti
 		w.mu.Unlock()
 	}
 	return w.Next(selfID, scene, target)
+}
+
+// TicketFor looks up a ticket by its platform msg_id without consuming a slot.
+func (w *Window) TicketFor(msgID string) (*Ticket, bool) {
+	if msgID == "" {
+		return nil, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t := w.byMsg[msgID]
+	if t == nil || time.Now().After(t.Expire) || t.Seq >= t.Limit {
+		return nil, false
+	}
+	cp := *t
+	return &cp, true
+}
+
+// NextTicket increments and returns the ticket identified by msg_id.
+func (w *Window) NextTicket(msgID string) (*Ticket, bool) {
+	if msgID == "" {
+		return nil, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t := w.byMsg[msgID]
+	if t == nil || time.Now().After(t.Expire) || t.Seq >= t.Limit {
+		return nil, false
+	}
+	t.Seq++
+	cp := *t
+	return &cp, true
+}
+
+// BumpTicket forces the next sequence on the ticket identified by msg_id.
+func (w *Window) BumpTicket(msgID string, seq int) {
+	if msgID == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if t := w.byMsg[msgID]; t != nil {
+		t.Seq = seq
+	}
+}
+
+// InvalidateTicket removes a ticket by msg_id (used when the platform reports
+// msg_id expired or its passive budget exhausted), including the latest-ticket
+// entry if it points to the same ticket.
+func (w *Window) InvalidateTicket(msgID string) {
+	if msgID == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t := w.byMsg[msgID]
+	if t == nil {
+		return
+	}
+	delete(w.byMsg, msgID)
+	key := wkey(t.SelfID, t.OriginScene, t.OriginTarget)
+	if w.m[key] == t {
+		delete(w.m, key)
+	}
 }
 
 // Next returns the next unused ticket, incrementing its sequence.
@@ -671,6 +757,31 @@ func (b *Bot) SendC2C(ctx context.Context, userOID string, msg message.Message) 
 
 // send implements the passive-first pipeline.
 func (b *Bot) send(ctx context.Context, scene Scene, target string, msg message.Message) (int64, error) {
+	return b.sendWithTicket(ctx, scene, target, msg, "")
+}
+
+// SendC2CByGroupMsg 用一条群消息的 msg_id 向该消息的发送者发起私聊被动回复
+// （官方 2026-11-17 新增能力）。
+//
+// groupMsgID 是群消息的内部 message_id（如 ctx.Event.MessageID / message_id
+// 字段）。成功时与群内回复共用同一个 msg_id 的次数上限（服务端判定，非好友
+// 返回 ErrNotFriend）。
+func (b *Bot) SendC2CByGroupMsg(ctx context.Context, groupMsgID int64, msg message.Message) (int64, error) {
+	oid, ok := b.ids.OID(groupMsgID)
+	if !ok {
+		return 0, fmt.Errorf("%w: unknown message id %d", ErrNotGroupMessage, groupMsgID)
+	}
+	t, ok := b.win.TicketFor(oid)
+	if !ok {
+		return 0, fmt.Errorf("%w: no usable passive ticket for message %d", ErrNoReplyWindow, groupMsgID)
+	}
+	if t.OriginScene != SceneGroup || t.SenderOID == "" {
+		return 0, fmt.Errorf("%w: message %d is not a group message with sender openid", ErrNotGroupMessage, groupMsgID)
+	}
+	return b.sendWithTicket(ctx, SceneC2C, t.SenderOID, msg, oid)
+}
+
+func (b *Bot) sendWithTicket(ctx context.Context, scene Scene, target string, msg message.Message, explicitTicket string) (int64, error) {
 	post, extra, err := b.buildPost(ctx, scene, target, msg)
 	if err != nil {
 		return 0, err
@@ -683,7 +794,7 @@ func (b *Bot) send(ctx context.Context, scene Scene, target string, msg message.
 		if _, err := b.deliver(ctx, scene, target, &MessagePost{
 			MsgType: 0, Content: post.Content,
 			MsgID: post.MsgID, MsgSeq: post.MsgSeq, EventID: post.EventID,
-		}); err != nil {
+		}, explicitTicket); err != nil {
 			return 0, err
 		}
 		post.Content = ""
@@ -695,16 +806,16 @@ func (b *Bot) send(ctx context.Context, scene Scene, target string, msg message.
 	if post.Markdown != nil && post.Media != nil {
 		media := post.Media
 		post.Media = nil
-		if _, err := b.deliver(ctx, scene, target, post); err != nil {
+		if _, err := b.deliver(ctx, scene, target, post, explicitTicket); err != nil {
 			return 0, err
 		}
 		return b.deliver(ctx, scene, target, &MessagePost{
 			MsgType: 7, Media: media,
 			MsgID: post.MsgID, MsgSeq: post.MsgSeq, EventID: post.EventID,
-		})
+		}, explicitTicket)
 	}
 
-	id, err := b.deliver(ctx, scene, target, post)
+	id, err := b.deliver(ctx, scene, target, post, explicitTicket)
 	if err != nil {
 		return 0, err
 	}
@@ -718,7 +829,7 @@ func (b *Bot) send(ctx context.Context, scene Scene, target string, msg message.
 		if e != nil {
 			continue
 		}
-		if _, e := b.deliver(ctx, scene, target, sub); e != nil {
+		if _, e := b.deliver(ctx, scene, target, sub, explicitTicket); e != nil {
 			b.log.Warnf("follow-up media dropped: %v", e)
 			break
 		}
@@ -728,13 +839,24 @@ func (b *Bot) send(ctx context.Context, scene Scene, target string, msg message.
 
 // deliver sends one built post: it takes a passive ticket, retries the
 // recoverable platform errors once, and refunds the slot on transport failures.
-func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *MessagePost) (int64, error) {
-	// 用 reply 段里的消息 id 精确关联票据，避免并发事件互相抢 msg_id。
-	var replyTo string
-	if post.MessageReference != nil {
-		replyTo = post.MessageReference.MessageID
+func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *MessagePost, ticketMsgID ...string) (int64, error) {
+	// 显式票据来源（群 msg_id 跨场景私聊回复）：直接按 msg_id 递增共享序号。
+	explicit := ""
+	if len(ticketMsgID) > 0 {
+		explicit = ticketMsgID[0]
 	}
-	t, hasTicket := b.win.NextFor(b.selfID, scene, target, replyTo)
+	var t *Ticket
+	var hasTicket bool
+	if explicit != "" {
+		t, hasTicket = b.win.NextTicket(explicit)
+	} else {
+		// 用 reply 段里的消息 id 精确关联票据，避免并发事件互相抢 msg_id。
+		var replyTo string
+		if post.MessageReference != nil {
+			replyTo = post.MessageReference.MessageID
+		}
+		t, hasTicket = b.win.NextFor(b.selfID, scene, target, replyTo)
+	}
 	if !hasTicket && post.EventID == "" && scene == SceneGroup {
 		// 没有 msg_id 票据时，退而用"最近一次事件"做被动回复。
 		// 注意：官方只允许少数事件用 event_id 回复
@@ -824,7 +946,7 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 			return 0, err
 		}
 		next := t.Seq + 1
-		b.win.Bump(b.selfID, scene, target, next) // the old seq is now taken
+		b.win.BumpTicket(t.MsgID, next) // the old seq is now taken
 		post.MsgID = t.MsgID
 		post.MsgSeq = next
 		if s2, e := b.post(ctx, scene, target, post); e == nil {
@@ -832,8 +954,12 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 		}
 		return 0, err
 
-	case 40034005, 304103, 40034128: // msg_id expired, or passive budget used up
-		b.win.Invalidate(b.selfID, scene, target)
+	case 40034128: // passive reply count/time limit exhausted: never burn proactive quota silently
+		b.win.InvalidateTicket(t.MsgID)
+		return 0, fmt.Errorf("%w: %v", ErrNoReplyWindow, err)
+
+	case 40034005, 304103: // msg_id expired: fall back to active push when allowed
+		b.win.InvalidateTicket(t.MsgID)
 		post.MsgID, post.MsgSeq = "", 0
 		if !b.caps.Proactive(scene, target) {
 			return 0, fmt.Errorf("%w: %v", ErrNoReplyWindow, err)
@@ -843,6 +969,13 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 			return 0, e
 		}
 		return b.accept(scene, target, s2, post), nil
+
+	case 40054004, 40054006: // not friend / friend verification failed
+		// 私聊回复失败不影响该 msg_id 继续在群内回复，不能作废整张票据。
+		return 0, fmt.Errorf("%w: %v", ErrNotFriend, err)
+
+	case 40034024: // msg_id/user_openid mismatch or invalid
+		return 0, fmt.Errorf("%w: %v", ErrInvalidC2CTarget, err)
 
 	case 40034006, 1100100, 1100101: // safety filter: do not retry
 		return 0, fmt.Errorf("%w: %v", ErrContentRejected, err)
@@ -854,7 +987,7 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 		post.Content = strings.ReplaceAll(post.Content, "<qqbot-at-everyone />", "")
 		if hasTicket {
 			next := t.Seq + 1
-			b.win.Bump(b.selfID, scene, target, next)
+			b.win.BumpTicket(t.MsgID, next)
 			post.MsgID, post.MsgSeq = t.MsgID, next
 		}
 		if s2, e := b.post(ctx, scene, target, post); e == nil {

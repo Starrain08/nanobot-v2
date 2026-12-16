@@ -103,15 +103,23 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 		b.caps.SetRecvAll(SceneGroup, groupOID, true)
 	}
 
-	// 被动回复票据：普通机器人每条消息 5 次，群里管理员/群主是 50 次（官方 20261117）。
-	limit := 5
-	if b.caps.BotAdmin(SceneGroup, groupOID) {
-		limit = 50
+	// 官方 20261117：每消息群内/私聊共用的上限是 5，特定开发者身份下可达 50；
+	// 该身份没有接口可查（真机实测 bot_state 为 admin 时仍被服务端拒在第 6 条），
+	// 所以本地只按官方上界 50 预留序号，真正的 5/50 判定以服务端 40034128 为准。
+	const groupTicketLimit = 50
+	// 群消息发送者的 openid：用于「群 msg_id → 私聊回复」的 user_openid 目标。
+	// 群事件通常没有 user_openid 字段，真机实测 author.id 可直接作为 C2C user_openid。
+	senderOID := ev.Author.UserOpenID
+	if senderOID == "" {
+		senderOID = ev.Author.ID
+	}
+	if senderOID == "" {
+		senderOID = ev.Author.MemberOpenID
 	}
 	// 测试模式注入的事件没有真实 msg_id，不建票据；回复会退化为
 	// 「最近一次事件」的 event_id 被动回复（INTERACTION_CREATE 支持）。
 	if !strings.HasPrefix(ev.ID, "INJ_") {
-		b.win.Touch(b.selfID, SceneGroup, groupOID, ev.ID, limit, groupPassiveTTL)
+		b.win.Touch(b.selfID, SceneGroup, groupOID, ev.ID, groupTicketLimit, groupPassiveTTL, senderOID)
 	}
 
 	segs := parseContent(ev.Content, func(oid string) int64 {
@@ -240,7 +248,7 @@ func (b *Bot) onC2CMessage(p *Payload) {
 	mid := b.ids.PutMsg(ev.ID)
 	b.rememberRoute(mid, SceneC2C, userOID)
 	// C2C: 4 replies within 60 minutes.
-	b.win.Touch(b.selfID, SceneC2C, userOID, ev.ID, 4, c2cPassiveTTL)
+	b.win.Touch(b.selfID, SceneC2C, userOID, ev.ID, 4, c2cPassiveTTL, userOID)
 
 	segs := parseContent(ev.Content, func(oid string) int64 {
 		if oid == "all" {

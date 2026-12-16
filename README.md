@@ -85,7 +85,8 @@ go run ./cmd/nanobot -config bots.yaml          # 多机器人 / Webhook
 | 群全量消息 | ✅ | `GROUP_MESSAGE_CREATE`，需群主开启"接收全部消息" |
 | 单聊消息 | ✅ | `C2C_MESSAGE_CREATE`，60 分钟 / 4 次窗口 |
 | 频道消息 | ✅ | `AT_MESSAGE_CREATE` 等，交给 ZeroBot 自带的 guild 处理 |
-| 被动回复窗口 | ✅ | 群 60 分钟/5 次（群管 50 次）、单聊 60 分钟/4 次，`msg_seq` 自动递增 |
+| 被动回复窗口 | ✅ | 群 60 分钟、单聊 60 分钟/4 次，`msg_seq` 自动递增；群被动次数本地按官方上界 50 预留，实际 5/50 由平台判定（超限 40034128 → `ErrNoReplyWindow`） |
+| 群消息私聊回复 | ✅ | 官方 2026-11-17：`Bot.SendC2CByGroupMsg(ctx, groupMsgID, msg)` / `nb.ReplyC2CFromGroup(ctx, msg)`，用群消息 `msg_id` 私聊回复发送者；与群内回复共用同一 `msg_id` 次数上限；非好友返回 `ErrNotFriend` |
 | 主动消息 | ✅（需授权） | 授权来自 `bot_state.allow_proactive_msg`（白名单）；发送被拒（40034100/40034105）时自动撤销 |
 | 全量消息开关 | ✅ | `GROUP_MSG_RECEIVE`/`GROUP_MSG_REJECT` 事件 + `GROUP_MESSAGE_CREATE` 到达，`nb.Bot.RecvAll(gid)` 查询 |
 | 用户头像 | ✅ | 事件 `author.avatar` / `mentions[].avatar` 自动缓存；缺失时按 `thirdqq.qlogo.cn/qqapp/{appid}/{openid}/{size}` 拼接，`nb.Bot.AvatarOf(uid)`；OneBot 动作 `get_user_avatar` |
@@ -476,13 +477,19 @@ engine.OnPrefix("echo ", zero.OnlyToMe).SetBlock(true).
 ```go
 bot.ApproveJoin(ctx, groupOpenID, memberOpenID, true, "")
 bot.SetMute(ctx, groupOpenID, []nb.MuteOp{{Op: "add", MemberOpenID: m, MuteExpireAt: t}})
+
+// 用当前群消息的 msg_id 私聊回复发送者（与群内回复共享被动次数）
+nb.ReplyC2CFromGroup(ctx, message.Message{message.Text("详细内容已私聊发送")})
+// 或显式指定某条群消息的内部 message_id：
+bot.SendC2CByGroupMsg(ctx, groupMsgID, message.Message{message.Text("...")})
 ```
 
 ## 边界与注意事项
 
 1. **idmap 必须备份**。openid 不可逆，映射表丢失 = 所有群/用户 id 重排，插件数据库全部错位。
-2. **被动窗口是硬约束**。一次事件最多回 5 条（群），超出的发送会返回 `ErrNoReplyWindow`，
-   请合并消息而不是连发。
+2. **被动窗口是硬约束**。群内回复与「群 msg_id 私聊回复」共用同一 `msg_id` 的被动次数
+   （普通 5 次；官方特定开发者身份下 50 次但无接口可查，真机实测 bot_state 为 admin 时仍是 5 次）；
+   超限返回 `ErrNoReplyWindow`，不会静默改发主动消息，请合并消息而不是连发。
 3. **群主开关不可控**。主动推送取决于群主设置，`GROUP_MSG_REJECT/RECEIVE` 事件会实时更新
    能力表；未授权时请降级。
 4. **白名单接口**。成员列表 / `bot_state` / 踢人 / 黑名单需向平台申请（错误码 11253）。
