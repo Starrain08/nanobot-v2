@@ -245,15 +245,21 @@ type Caps struct {
 	recvAll map[string]int8
 	// botAdmin 记录机器人自己在该群是不是管理员/群主（决定被动回复 5 次还是 50 次）
 	botAdmin map[string]bool
+	// recvScope 记录 recv_msg_setting 原文：all / only_mention / mention_and_context
+	recvScope map[string]string
+	// adminPerms 记录机器人管理员权限：permission -> 是否可用
+	adminPerms map[string]map[string]bool
 }
 
 // NewCaps builds the capability table.
 func NewCaps() *Caps {
 	return &Caps{
-		proactive: make(map[string]bool),
-		botAdmin:  make(map[string]bool),
-		whitelist: make(map[Scene]bool),
-		recvAll:   make(map[string]int8),
+		proactive:  make(map[string]bool),
+		botAdmin:   make(map[string]bool),
+		whitelist:  make(map[Scene]bool),
+		recvAll:    make(map[string]int8),
+		recvScope:  make(map[string]string),
+		adminPerms: make(map[string]map[string]bool),
 	}
 }
 
@@ -297,6 +303,94 @@ func (c *Caps) recvAllLocked(scene Scene, target string) (all, known bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// SetRecvScope records recv_msg_setting as reported by bot_state or events.
+func (c *Caps) SetRecvScope(scene Scene, target, setting string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := string(scene) + "\x00" + target
+	if c.recvScope == nil {
+		c.recvScope = make(map[string]string)
+	}
+	if c.recvAll == nil {
+		c.recvAll = make(map[string]int8)
+	}
+	setting = strings.TrimSpace(setting)
+	c.recvScope[key] = setting
+	if setting == "all" {
+		c.recvAll[key] = 1
+	} else if setting != "" {
+		c.recvAll[key] = 2
+	}
+}
+
+// RecvScope returns recv_msg_setting and whether it is known.
+func (c *Caps) RecvScope(scene Scene, target string) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	all, known := c.recvAllLocked(scene, target)
+	if !known {
+		return "", false
+	}
+	if s := c.recvScope[string(scene)+"\x00"+target]; s != "" {
+		return s, true
+	}
+	if all {
+		return "all", true
+	}
+	return "", true
+}
+
+// SetAdminPermissions replaces the bot's admin-permission snapshot.
+func (c *Caps) SetAdminPermissions(scene Scene, target string, items []BotPermissionItem) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := make(map[string]bool, len(items))
+	for _, it := range items {
+		if it.Permission != "" {
+			m[it.Permission] = it.GroupAuthorized
+		}
+	}
+	if c.adminPerms == nil {
+		c.adminPerms = make(map[string]map[string]bool)
+	}
+	c.adminPerms[string(scene)+"\x00"+target] = m
+}
+
+// SetAdminPermission updates a single permission (from GROUP_BOT_PERMISSION_CHANGE).
+func (c *Caps) SetAdminPermission(scene Scene, target, perm string, enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := string(scene) + "\x00" + target
+	if c.adminPerms == nil {
+		c.adminPerms = make(map[string]map[string]bool)
+	}
+	m := c.adminPerms[key]
+	if m == nil {
+		m = make(map[string]bool)
+		c.adminPerms[key] = m
+	}
+	m[perm] = enabled
+}
+
+// ClearAdminPermissions drops the cached permission snapshot.
+func (c *Caps) ClearAdminPermissions(scene Scene, target string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.adminPerms, string(scene)+"\x00"+target)
+}
+
+// AdminPermission reports whether perm is granted to the bot, and whether known.
+func (c *Caps) AdminPermission(scene Scene, target, perm string) (bool, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	m := c.adminPerms[string(scene)+"\x00"+target]
+	if m == nil {
+		return false, false
+	}
+	v, ok := m[perm]
+	return v, ok
 }
 
 // RecvAll reports whether the group is known to push every message.

@@ -39,6 +39,14 @@ func (b *Bot) handlePayload(p *Payload) {
 		b.onGroupMember(p, "group_increase")
 	case "GROUP_MEMBER_REMOVE":
 		b.onGroupMember(p, "group_decrease")
+	case "GROUP_BOT_PROACTIVE_MSG_CHANGE":
+		b.onProactiveChange(p)
+	case "GROUP_BOT_RECV_SCOPE_CHANGE":
+		b.onRecvScopeChange(p)
+	case "GROUP_MEMBER_ROLE_CHANGE":
+		b.onMemberRoleChange(p)
+	case "GROUP_BOT_PERMISSION_CHANGE":
+		b.onBotPermissionChange(p)
 	case "GROUP_JOIN_REQUEST":
 		b.onJoinRequest(p)
 	case "GROUP_MSG_REJECT", "GROUP_MSG_RECEIVE":
@@ -462,6 +470,87 @@ func (b *Bot) onFriend(p *Payload, notice string) {
 		"self_id":     b.selfID,
 		"user_id":     b.ids.IID("user", ev.OpenID),
 	}, p)
+}
+
+// onProactiveChange 处理 GROUP_BOT_PROACTIVE_MSG_CHANGE（2026-12-11 新增）。
+func (b *Bot) onProactiveChange(p *Payload) {
+	var ev struct {
+		GroupOpenID string `json:"group_openid"`
+		Allow       bool   `json:"allow_proactive_msg"`
+		Previous    bool   `json:"previous_allow_proactive_msg"`
+		OpMember    string `json:"op_member_openid"`
+	}
+	if !b.decode(p, &ev) || ev.GroupOpenID == "" {
+		return
+	}
+	b.caps.SetProactive(SceneGroup, ev.GroupOpenID, ev.Allow)
+	gid := b.ids.IID("group", ev.GroupOpenID)
+	b.rememberGroup(gid, ev.GroupOpenID)
+	b.log.Infof("[caps] 群 %d 主动消息开关：%v → %v（操作者 %s）", gid, ev.Previous, ev.Allow, ev.OpMember)
+}
+
+// onRecvScopeChange 处理 GROUP_BOT_RECV_SCOPE_CHANGE（2026-12-11 新增）。
+func (b *Bot) onRecvScopeChange(p *Payload) {
+	var ev struct {
+		GroupOpenID string `json:"group_openid"`
+		Setting     string `json:"recv_msg_setting"`
+		Previous    string `json:"previous_recv_msg_setting"`
+		OpMember    string `json:"op_member_openid"`
+	}
+	if !b.decode(p, &ev) || ev.GroupOpenID == "" {
+		return
+	}
+	b.caps.SetRecvScope(SceneGroup, ev.GroupOpenID, ev.Setting)
+	gid := b.ids.IID("group", ev.GroupOpenID)
+	b.rememberGroup(gid, ev.GroupOpenID)
+	b.log.Infof("[caps] 群 %d 接收范围：%s → %s（操作者 %s）", gid, ev.Previous, ev.Setting, ev.OpMember)
+}
+
+// onMemberRoleChange 处理 GROUP_MEMBER_ROLE_CHANGE（2026-12-11 新增）。
+// 官方文档：这是机器人在群内角色变化，被设为管理员时附带管理员权限快照。
+func (b *Bot) onMemberRoleChange(p *Payload) {
+	var ev struct {
+		GroupOpenID      string              `json:"group_openid"`
+		MemberOpenID     string              `json:"member_openid"`
+		OpMemberOpenID   string              `json:"op_member_openid"`
+		MemberRole       string              `json:"member_role"`
+		PreviousRole     string              `json:"previous_member_role"`
+		AdminPermissions []BotPermissionItem `json:"admin_permissions"`
+	}
+	if !b.decode(p, &ev) || ev.GroupOpenID == "" {
+		return
+	}
+	gid := b.ids.IID("group", ev.GroupOpenID)
+	b.rememberGroup(gid, ev.GroupOpenID)
+	role := roleOf(ev.MemberRole)
+	admin := role == "admin" || role == "owner"
+	b.caps.SetBotAdmin(SceneGroup, ev.GroupOpenID, admin)
+	if len(ev.AdminPermissions) > 0 {
+		b.caps.SetAdminPermissions(SceneGroup, ev.GroupOpenID, ev.AdminPermissions)
+	} else if !admin {
+		b.caps.ClearAdminPermissions(SceneGroup, ev.GroupOpenID)
+	}
+	b.log.Infof("[caps] 群 %d 机器人角色：%s → %s（权限项 %d 条）", gid, ev.PreviousRole, ev.MemberRole, len(ev.AdminPermissions))
+}
+
+// onBotPermissionChange 处理 GROUP_BOT_PERMISSION_CHANGE（2026-12-11 新增）。
+func (b *Bot) onBotPermissionChange(p *Payload) {
+	var ev struct {
+		GroupOpenID string                `json:"group_openid"`
+		Changes     []BotPermissionChange `json:"changes"`
+		OpMember    string                `json:"op_member_openid"`
+	}
+	if !b.decode(p, &ev) || ev.GroupOpenID == "" {
+		return
+	}
+	for _, c := range ev.Changes {
+		if c.Permission != "" {
+			b.caps.SetAdminPermission(SceneGroup, ev.GroupOpenID, c.Permission, c.Enabled)
+		}
+	}
+	gid := b.ids.IID("group", ev.GroupOpenID)
+	b.rememberGroup(gid, ev.GroupOpenID)
+	b.log.Infof("[caps] 群 %d 管理员权限变更 %d 项（操作者 %s）", gid, len(ev.Changes), ev.OpMember)
 }
 
 func (b *Bot) onInteraction(p *Payload) {

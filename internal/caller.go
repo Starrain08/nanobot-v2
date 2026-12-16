@@ -130,7 +130,7 @@ func (b *Bot) dispatch(ctx context.Context, action string, p zero.Params) (zero.
 		}
 		b.log.Warnf("[撤回] %s 消息 msg_id=%s target=%s", route.Scene, oid, target)
 		if err := b.api.Do(ctx, "DELETE", path, nil, nil); err != nil {
-			return failResp(1200, err.Error()), err
+			return failResp(1200, recallErrText(err)), err
 		}
 		return okData(map[string]interface{}{}), nil
 
@@ -323,6 +323,26 @@ func (b *Bot) dispatch(ctx context.Context, action string, p zero.Params) (zero.
 //
 //	40012010 应用无接口访问权限
 //	11253    应用无接口访问权限（部分接口用这个码）
+// recallErrText 把撤回接口的错误码映射成可读原因（2026-11-27 起平台区分
+// 40064009 已被其他成员撤回 / 40064010 已被本机器人撤回）。
+func recallErrText(err error) string {
+	if ee, ok := err.(*EmbeddedError); ok {
+		switch ee.ErrCode {
+		case 40064004:
+			return "已超出消息撤回时限（发送超过 2 分钟）"
+		case 40064009:
+			return "消息已被其他成员撤回"
+		case 40064010:
+			return "消息已被本机器人撤回，无法重复操作"
+		case 40062003:
+			return "无操作权限（机器人需要是群管理员）"
+		case 50065001:
+			return "消息撤回失败，请稍后重试"
+		}
+	}
+	return err.Error()
+}
+
 func isNoPermission(err error) bool {
 	ee, ok := err.(*EmbeddedError)
 	if !ok {

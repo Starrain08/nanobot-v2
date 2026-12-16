@@ -81,6 +81,7 @@ type Bot struct {
 	userOpenIDs sync.Map     // uid → 单聊 openid（好友信息接口要用）
 	roster      sync.Map     // gid → *groupRoster
 	memberCap   sync.Map     // gid → memberListCap
+	stateProbe  sync.Map     // gid → time.Time（上次 bot_state 探测失败时间）
 	rosterPath  string       // 旧版 roster.json，仅用于一次性导入
 	rosterDB    *rosterStore // SQLite 存储（nil 时退化为纯内存）
 	rosterMu    sync.Mutex
@@ -967,10 +968,61 @@ func (b *Bot) BotState(ctx context.Context, groupOID string) (*GroupBotState, er
 	if err := b.api.Do(ctx, "GET", "/v2/groups/"+groupOID+"/bot_state", nil, &out); err != nil {
 		return nil, err
 	}
-	b.caps.SetProactive(SceneGroup, groupOID, out.AllowProactiveMsg)
-	b.caps.SetRecvAll(SceneGroup, groupOID, out.RecvMsgSetting == "all")
-	b.caps.SetBotAdmin(SceneGroup, groupOID, isAdminRole(out.MemberRole))
+	b.applyBotState(groupOID, &out)
 	return &out, nil
+}
+
+// applyBotState 把 bot_state 结果写入能力缓存。
+func (b *Bot) applyBotState(groupOID string, out *GroupBotState) {
+	if out == nil {
+		return
+	}
+	b.caps.SetProactive(SceneGroup, groupOID, out.AllowProactiveMsg)
+	b.caps.SetRecvScope(SceneGroup, groupOID, out.RecvMsgSetting)
+	admin := isAdminRole(out.MemberRole)
+	b.caps.SetBotAdmin(SceneGroup, groupOID, admin)
+	if len(out.AdminPermissions) > 0 {
+		b.caps.SetAdminPermissions(SceneGroup, groupOID, out.AdminPermissions)
+	} else if !admin {
+		b.caps.ClearAdminPermissions(SceneGroup, groupOID)
+	}
+}
+
+// RecvScope returns recv_msg_setting（all / only_mention / mention_and_context）。
+//
+// 已知时直接走缓存；未知时尝试用白名单接口 bot_state 探测一次（失败结果缓存
+// 10 分钟，避免非白名单机器人每条指令都打接口）。探测不到返回 known=false。
+func (b *Bot) RecvScope(ctx context.Context, gid int64) (string, bool) {
+	oid, ok := b.ids.OID(gid)
+	if !ok {
+		return "", false
+	}
+	if s, known := b.caps.RecvScope(SceneGroup, oid); known {
+		return s, true
+	}
+	if v, hit := b.stateProbe.Load(gid); hit {
+		if time.Since(v.(time.Time)) < 10*time.Minute {
+			return "", false
+		}
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := b.BotState(pctx, oid); err != nil {
+		b.stateProbe.Store(gid, time.Now())
+		return "", false
+	}
+	return b.caps.RecvScope(SceneGroup, oid)
+}
+
+// AdminPermission reports whether the bot is granted an admin permission
+// (remove_member / recall_others_message / at_all_members). known=false if no
+// snapshot has been observed yet.
+func (b *Bot) AdminPermission(gid int64, perm string) (enabled, known bool) {
+	oid, ok := b.ids.OID(gid)
+	if !ok {
+		return false, false
+	}
+	return b.caps.AdminPermission(SceneGroup, oid, perm)
 }
 
 // RecvAllState reports whether the group delivers every message, and whether

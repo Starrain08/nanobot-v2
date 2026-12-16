@@ -123,7 +123,7 @@ func init() {
 		if bot.MemberListAllowed(eventCtx(), ctx.Event.GroupID) {
 			return false // 有成员列表权限，放行
 		}
-		if all, known := bot.RecvAllState(ctx.Event.GroupID); known && all {
+		if setting, known := bot.RecvScope(eventCtx(), ctx.Event.GroupID); known && setting == "all" {
 			return false // 全量消息已确认开启，成员池够用，放行
 		}
 		ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(hintBlocked))
@@ -141,7 +141,9 @@ func init() {
 		if !ok {
 			return false
 		}
-		if all, known := bot.RecvAllState(ctx.Event.GroupID); !known || all {
+		// 未知时尝试探测一次（白名单走 bot_state；普通机器人只能等事件/全量消息）。
+		setting, known := bot.RecvScope(eventCtx(), ctx.Event.GroupID)
+		if !known || setting == "all" {
 			return false
 		}
 		ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(hintRecvAll))
@@ -155,26 +157,55 @@ func init() {
 		}
 		gid := ctx.Event.GroupID
 		members := bot.MemberListAllowed(eventCtx(), gid)
-		all, known := bot.RecvAllState(gid)
+		setting, known := bot.RecvScope(eventCtx(), gid)
 		memberText := statusAvailable
 		if !members {
 			memberText = statusUnavailable
 		}
 		recvText := statusUnknown
 		if known {
-			if all {
-				recvText = statusOn
+			if setting == "all" {
+				recvText = "已开启（all）"
 			} else {
-				recvText = statusOff
+				recvText = "未开启（" + setting + "）"
 			}
 		}
 		ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
 			"群成员能力检查\n",
 			"· 群成员列表：", memberText, "\n",
-			"· 接收全量消息：", recvText, "\n\n",
+			"· 接收消息范围：", recvText, "\n",
+			"· 管理员权限：", adminPermText(bot, gid), "\n\n",
 			"任意一项可用时，需要枚举群成员的指令均可正常使用。",
 		))
 	})
+}
+
+// adminPermText 展示机器人管理员权限快照（2026-12-11 bot_state 新增字段）。
+func adminPermText(bot *nb.Bot, gid int64) string {
+	perms := []string{"remove_member", "recall_others_message", "at_all_members"}
+	names := map[string]string{
+		"remove_member":         "移除成员",
+		"recall_others_message": "撤回他人消息",
+		"at_all_members":        "@全体成员",
+	}
+	var parts []string
+	knownAny := false
+	for _, p := range perms {
+		ok, known := bot.AdminPermission(gid, p)
+		if !known {
+			continue
+		}
+		knownAny = true
+		if ok {
+			parts = append(parts, names[p]+"✓")
+		} else {
+			parts = append(parts, names[p]+"✗")
+		}
+	}
+	if !knownAny {
+		return "尚未确认"
+	}
+	return strings.Join(parts, " / ")
 }
 
 // eventCtx 给探测接口一个上下文（探测内部自带 10 秒超时）。

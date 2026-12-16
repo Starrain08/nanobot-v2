@@ -305,21 +305,37 @@ type SentMessage struct {
 
 // GroupInfo is GET /v2/groups/{g}/info (whitelist).
 type GroupInfo struct {
-	GroupOpenID     string   `json:"group_openid"`
-	GroupName       string   `json:"group_name"`
-	GroupFingerMemo string   `json:"group_finger_memo"`
-	GroupClassText  string   `json:"group_class_text"`
-	GroupTags       []string `json:"group_tags"`
-	GroupMemberNum  int      `json:"group_member_num"`
+	GroupOpenID      string   `json:"group_openid"`
+	GroupName        string   `json:"group_name"`
+	GroupFingerMemo  string   `json:"group_finger_memo"`
+	GroupClassText   string   `json:"group_class_text"`
+	GroupTags        []string `json:"group_tags"`
+	GroupMemberNum   int      `json:"group_member_num"`
+	UnionGroupOpenID string   `json:"union_group_openid"`
+	OwnerOpenID      string   `json:"owner_openid"`
+	OwnerUnionOpenID string   `json:"owner_union_openid"`
+}
+
+// BotPermissionItem is one admin permission grant (bot_state / role event).
+type BotPermissionItem struct {
+	Permission      string `json:"permission"`
+	GroupAuthorized bool   `json:"group_authorized"`
+}
+
+// BotPermissionChange is one item of GROUP_BOT_PERMISSION_CHANGE.
+type BotPermissionChange struct {
+	Permission string `json:"permission"`
+	Enabled    bool   `json:"enabled"`
 }
 
 // GroupBotState is GET /v2/groups/{g}/bot_state (whitelist).
 type GroupBotState struct {
-	MemberOpenID      string `json:"member_openid"`
-	JoinedAt          string `json:"joined_at"`
-	AllowProactiveMsg bool   `json:"allow_proactive_msg"`
-	RecvMsgSetting    string `json:"recv_msg_setting"`
-	MemberRole        string `json:"member_role"`
+	MemberOpenID      string              `json:"member_openid"`
+	JoinedAt          string              `json:"joined_at"`
+	AllowProactiveMsg bool                `json:"allow_proactive_msg"`
+	RecvMsgSetting    string              `json:"recv_msg_setting"`
+	MemberRole        string              `json:"member_role"`
+	AdminPermissions  []BotPermissionItem `json:"admin_permissions"`
 }
 
 // GroupMember is one entry of the member list.
