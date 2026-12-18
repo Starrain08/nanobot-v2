@@ -11,13 +11,13 @@ import (
 	"time"
 
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
-	fcext "github.com/FloatTech/floatbox/ctxext"
 	"github.com/FloatTech/floatbox/math"
 	sql "github.com/FloatTech/sqlite"
 
 	ctrl "github.com/FloatTech/zbpctrl"
 	"github.com/FloatTech/zbputils/control"
 	"github.com/FloatTech/zbputils/ctxext"
+	"github.com/sirupsen/logrus"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 )
@@ -128,6 +128,8 @@ var (
 	discountList  = make(map[string]int, 50)              // 价格波动信息
 	enchantLevel  = []string{"0", "Ⅰ", "Ⅱ", "Ⅲ"}
 	dbdata        fishdb
+	dbMu          sync.Mutex
+	dbReady       bool
 )
 
 var (
@@ -150,19 +152,47 @@ var (
 			"- 查看钓鱼规则\n",
 		PublicDataFolder: "McFish",
 	}).ApplySingle(ctxext.DefaultSingle)
-	getdb = fcext.DoOnceOnSuccess(func(ctx *zero.Ctx) bool {
-		dbdata.db = sql.New(engine.DataFolder() + "fishdata.db")
-		err := dbdata.db.Open(time.Hour * 24)
-		if err != nil {
-			ctx.SendChain(message.Text("[ERROR at main.go.1]:", err))
-			return false
+	getdb = func(ctx *zero.Ctx) bool {
+		dbMu.Lock()
+		if !dbReady {
+			dbdata.db = sql.New(engine.DataFolder() + "fishdata.db")
+			err := dbdata.db.Open(time.Hour * 24)
+			if err != nil {
+				dbMu.Unlock()
+				ctx.SendChain(message.Text("[ERROR at main.go.1]:", err))
+				return false
+			}
+			if err := ensureMcFishMeta(); err != nil {
+				dbMu.Unlock()
+				ctx.SendChain(message.Text("[ERROR] 钓鱼数据初始化失败（需要联网下载一次）：", err))
+				return false
+			}
+			dataMu.Lock()
+			err = loadArticles()
+			dataMu.Unlock()
+			if err != nil {
+				dbMu.Unlock()
+				ctx.SendChain(message.Text("[ERROR] 钓鱼数据初始化失败（需要联网下载一次）：", err))
+				return false
+			}
+			// 首次触发立即在后台触发一次全量缓存/更新检查，不阻塞首条命令。
+			lastCacheCheck.Store(0)
+			dbReady = true
 		}
-		if err := loadArticles(); err != nil {
-			ctx.SendChain(message.Text("[ERROR] 钓鱼数据初始化失败（需要联网下载一次）：", err))
-			return false
+		dbMu.Unlock()
+
+		// 后续触发：正常情况下直接用内存缓存；后台按间隔检查更新。
+		scheduleMcFishCacheCheck()
+		if pendingReload.Load() && dataMu.TryLock() {
+			if err := loadArticles(); err != nil {
+				logrus.Warnf("[mcfish] 重载更新后的数据失败: %v", err)
+			} else {
+				pendingReload.Store(false)
+			}
+			dataMu.Unlock()
 		}
 		return true
-	})
+	}
 )
 
 // loadArticles 拉取并解析 articlesInfo.json，同时初始化概率表。
@@ -859,6 +889,30 @@ func (sql *fishdb) updateCanSalesFor(uid int64, saleName string, sales int) erro
 func checkIsWaste(thing string) bool {
 	for _, v := range wasteList {
 		if v == thing {
+			return true
+		}
+	}
+	return false
+}
+
+// isThingName / isPoleName 在运行时判断名称，供命令规则使用：
+// 数据是首次触发时才加载的，初始化阶段不能把列表拼进正则（那样得到空正则）。
+func isThingName(name string) bool {
+	dataMu.RLock()
+	defer dataMu.RUnlock()
+	for _, n := range thingList {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isPoleName(name string) bool {
+	dataMu.RLock()
+	defer dataMu.RUnlock()
+	for _, n := range poleList {
+		if n == name {
 			return true
 		}
 	}

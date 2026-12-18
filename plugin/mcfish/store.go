@@ -46,6 +46,8 @@ func limitSet(ctx *zero.Ctx) *rate.Limiter {
 
 func init() {
 	engine.OnFullMatchGroup([]string{"钓鱼看板", "钓鱼商店"}, getdb, refreshFish).SetBlock(true).Limit(limitSet).Handle(func(ctx *zero.Ctx) {
+		dataMu.RLock()
+		defer dataMu.RUnlock()
 		infos, err := dbdata.getStoreInfo()
 		if err != nil {
 			ctx.SendChain(message.Text("[ERROR at store.go.2]:", err))
@@ -68,7 +70,12 @@ func init() {
 		}
 		ctx.SendChain(message.ImageBytes(pic))
 	})
-	engine.OnRegex(`^出售(`+strings.Join(thingList, "|")+`)\s*(\d*)$`, getdb, refreshFish).SetBlock(true).Limit(limitSet).Handle(func(ctx *zero.Ctx) {
+	engine.OnRegex(`^出售([^\d\s]+)\s*(\d*)$`, getdb, func(ctx *zero.Ctx) bool {
+		m := ctx.State["regex_matched"].([]string)
+		return len(m) > 1 && isThingName(m[1])
+	}, refreshFish).SetBlock(true).Limit(limitSet).Handle(func(ctx *zero.Ctx) {
+		dataMu.RLock()
+		defer dataMu.RUnlock()
 		uid := ctx.Event.UserID
 		thingName := ctx.State["regex_matched"].([]string)[1]
 		number, _ := strconv.Atoi(ctx.State["regex_matched"].([]string)[2])
@@ -319,6 +326,8 @@ func init() {
 		ctx.Send(message.ReplyWithMessage(ctx.Event.MessageID, message.Text("成功出售", thingName, "：", number, "个", ",你赚到了", pice*number, msg)))
 	})
 	engine.OnRegex(`^出售所有垃圾`, getdb, refreshFish).SetBlock(true).Limit(limitSet).Handle(func(ctx *zero.Ctx) {
+		dataMu.RLock()
+		defer dataMu.RUnlock()
 		uid := ctx.Event.UserID
 
 		articles, err := dbdata.getUserTypeInfo(uid, "waste")
@@ -394,7 +403,12 @@ func init() {
 		}
 		ctx.Send(message.ReplyWithMessage(ctx.Event.MessageID, message.Text("出售成功,你赚到了", pice, msg)))
 	})
-	engine.OnRegex(`^购买(`+strings.Join(thingList, "|")+`|初始木竿)\s*(\d*)$`, getdb, refreshFish).SetBlock(true).Limit(limitSet).Handle(func(ctx *zero.Ctx) {
+	engine.OnRegex(`^购买([^\d\s]+)\s*(\d*)$`, getdb, func(ctx *zero.Ctx) bool {
+		m := ctx.State["regex_matched"].([]string)
+		return len(m) > 1 && (isThingName(m[1]) || m[1] == "初始木竿")
+	}, refreshFish).SetBlock(true).Limit(limitSet).Handle(func(ctx *zero.Ctx) {
+		dataMu.RLock()
+		defer dataMu.RUnlock()
 		uid := ctx.Event.UserID
 		thingName := ctx.State["regex_matched"].([]string)[1]
 		number, _ := strconv.Atoi(ctx.State["regex_matched"].([]string)[2])

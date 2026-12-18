@@ -163,3 +163,17 @@ func TestXiaotuAssetsSynced(t *testing.T) {
 		t.Fatalf("data/xiaotu 素材过少: %d", len(entries))
 	}
 }
+
+// TestMcFishLazyListRules: 数据是首次命令才加载的；出售/购买/装备命令规则不能
+// 在 init 阶段把空列表拼成正则（否则这些指令永远匹配不到）。
+func TestMcFishLazyListRules(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_FISH_CMD_" + suffix
+	u1 := "U_FISH_CMD_" + suffix
+
+	got := h.say(t, group, u1, "购买木竿", 15*time.Second)
+	if got == "" {
+		t.Fatal("购买木竿 没有回复（动态名称规则可能失效）")
+	}
+}
