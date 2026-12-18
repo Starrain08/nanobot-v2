@@ -353,7 +353,7 @@ func init() {
 				numberOfFish = number
 			}
 			if picName != "" {
-				pic, err := engine.GetLazyData(picName+".png", false)
+				pic, err := loadMcFishData(picName + ".png")
 				if err != nil {
 					logrus.Warnln("[mcfish]error:", err)
 					ctx.SendChain(message.At(uid), message.Text("恭喜你钓到了", numberOfFish, thingName, "\n", msg))

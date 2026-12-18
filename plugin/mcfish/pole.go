@@ -430,69 +430,10 @@ func init() {
 						return
 					}
 					if nextcmd == "梭哈" {
-						totalBatches := totalCount / 3
-						success := 0
-						fail := 0
-						remaining := make([]int, len(articles))
-						for i := range articles {
-							remaining[i] = articles[i].Number
-						}
-						newRods := make([]article, 0, totalBatches)
-						cursor := 0
-						for batch := 0; batch < totalBatches; batch++ {
-							indices := unitIndices[cursor : cursor+3]
-							cursor += 3
-							sumInduce := 0
-							sumFavor := 0
-							for _, idx := range indices {
-								sumInduce += poles[idx].Induce
-								sumFavor += poles[idx].Favor
-								remaining[idx]--
-							}
-							avgInduce := sumInduce / 3
-							avgFavor := sumFavor / 3
-							if rand.Intn(100) < 90 {
-								attribute := strconv.Itoa(durationList[thingName]) + "/0/" + strconv.Itoa(avgInduce) + "/" + strconv.Itoa(avgFavor)
-								newRods = append(newRods, article{
-									Duration: time.Now().UnixNano() + int64(batch),
-									Type:     "pole",
-									Name:     thingName,
-									Number:   1,
-									Other:    attribute,
-								})
-								success++
-							} else {
-								fail++
-							}
-						}
-						// 写回被消耗的材料（只扣实际用量，不整行清空）
-						for i, info := range articles {
-							if remaining[i] == info.Number {
-								continue
-							}
-							info.Number = remaining[i]
-							if err := dbdata.updateUserThingInfo(uid, info); err != nil {
-								ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))
-								return
-							}
-						}
-						for _, rod := range newRods {
-							if err := dbdata.updateUserThingInfo(uid, rod); err != nil {
-								ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))
-								return
-							}
-						}
-						remainingCount := totalCount % 3
-						msgText := "合成完成，成功：" + strconv.Itoa(success) + " 个，失败：" + strconv.Itoa(fail) + " 个"
-						if remainingCount > 0 {
-							msgText += "，剩余 " + strconv.Itoa(remainingCount) + " 根材料未参与合成"
-						}
-						ctx.Send(
-							message.ReplyWithMessage(ctx.Event.MessageID,
-								message.Text(msgText),
-							),
-						)
-						return
+						// 原版逻辑：一次性把可凑成 3 的倍数的全部材料都投入，整体判定一次 90%。
+						list = append([]int(nil), unitIndices[:(totalCount/3)*3]...)
+						check = true
+						break
 					}
 					chooseList := strings.Split(nextcmd, " ")
 					if len(chooseList) != 3 {

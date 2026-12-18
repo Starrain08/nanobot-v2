@@ -177,7 +177,7 @@ var (
 // 另外把"失败就 panic"改成返回错误：init 不再联网，第一次使用时加载，
 // 失败只影响这一条指令，不会拖垮整个进程。
 func loadArticles() error {
-	if _, err := engine.GetLazyData("articlesInfo.json", true); err != nil {
+	if _, err := loadMcFishData("articlesInfo.json"); err != nil {
 		return err
 	}
 	// 允许重试：每次先清空，避免失败后重跑时把列表重复追加。

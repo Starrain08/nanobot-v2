@@ -30,7 +30,7 @@ var (
 		return file.GetLazyData(text.BoldFontFile, control.Md5File, true)
 	}
 	loadEquipImage = func(name string) ([]byte, error) {
-		return engine.GetLazyData(name+".png", false)
+		return loadMcFishData(name + ".png")
 	}
 )
 
