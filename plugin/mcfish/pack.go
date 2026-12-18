@@ -4,6 +4,7 @@ package mcfish
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"strconv"
@@ -18,8 +19,19 @@ import (
 	"github.com/FloatTech/zbputils/control"
 	"github.com/FloatTech/zbputils/ctxext"
 	"github.com/FloatTech/zbputils/img/text"
+	"github.com/sirupsen/logrus"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
+)
+
+// 可注入的加载函数：测试里可模拟联网失败/字体缺失，避免依赖网络与本地数据目录。
+var (
+	getPackFont = func() ([]byte, error) {
+		return file.GetLazyData(text.BoldFontFile, control.Md5File, true)
+	}
+	loadEquipImage = func(name string) ([]byte, error) {
+		return engine.GetLazyData(name+".png", false)
+	}
 )
 
 func init() {
@@ -199,7 +211,7 @@ func init() {
 }
 
 func drawPackImage(uid int64, equipInfo equip, articles []article) (imagePicByte []byte, err error) {
-	fontdata, err := file.GetLazyData(text.BoldFontFile, control.Md5File, true)
+	fontdata, err := getPackFont()
 	if err != nil {
 		return nil, err
 	}
@@ -207,37 +219,37 @@ func drawPackImage(uid int64, equipInfo equip, articles []article) (imagePicByte
 		wg         sync.WaitGroup
 		equipBlock image.Image // 装备信息
 		packBlock  image.Image // 背包信息
+		equipErr   error
+		packErr    error
 	)
-	wg.Add(1)
+	wg.Add(2)
 	// 绘制ID
 	go func() {
 		defer wg.Done()
 		if equipInfo == (equip{}) {
-			equipBlock, err = drawEquipEmptyBlock(fontdata)
+			equipBlock, equipErr = drawEquipEmptyBlock(fontdata)
 		} else {
-			equipBlock, err = drawEquipInfoBlock(equipInfo, fontdata)
-		}
-		if err != nil {
-			return
+			equipBlock, equipErr = drawEquipInfoBlock(equipInfo, fontdata)
 		}
 	}()
-	wg.Add(1)
 	// 绘制基本信息
 	go func() {
 		defer wg.Done()
 		if len(articles) == 0 {
-			packBlock, err = drawArticleEmptyBlock(fontdata)
+			packBlock, packErr = drawArticleEmptyBlock(fontdata)
 		} else {
-			packBlock, err = drawArticleInfoBlock(uid, articles, fontdata)
-		}
-		if err != nil {
-			return
+			packBlock, packErr = drawArticleInfoBlock(uid, articles, fontdata)
 		}
 	}()
 	wg.Wait()
+	if equipErr != nil {
+		return nil, fmt.Errorf("装备信息绘制失败: %w", equipErr)
+	}
+	if packErr != nil {
+		return nil, fmt.Errorf("背包信息绘制失败: %w", packErr)
+	}
 	if equipBlock == nil || packBlock == nil {
-		err = errors.New("生成图片失败,数据缺失")
-		return
+		return nil, errors.New("生成图片失败: 绘制结果为空")
 	}
 	// 计算图片高度
 	backDX := 1020
@@ -256,6 +268,24 @@ func drawPackImage(uid int64, equipInfo equip, articles []article) (imagePicByte
 	canvas.DrawImage(packBlock, 10, 10+equipBlock.Bounds().Dy()+10)
 
 	return factory.ToBytes(canvas.Image())
+}
+
+// equipPlaceholder 生成装备图标缺失时的灰色占位图。
+func equipPlaceholder(w, h int) image.Image {
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	c := gg.NewContext(w, h)
+	c.SetRGB255(220, 220, 220)
+	c.Clear()
+	c.SetRGB255(150, 150, 150)
+	c.SetLineWidth(3)
+	c.DrawRectangle(0, 0, float64(w), float64(h))
+	c.Stroke()
+	return c.Image()
 }
 
 // 绘制装备栏区域
@@ -313,16 +343,25 @@ func drawEquipInfoBlock(equipInfo equip, fontdata []byte) (image.Image, error) {
 	canvas.SetLineWidth(3)
 	canvas.SetRGBA255(0, 0, 0, 255)
 	canvas.Stroke()
-	getAvatar, err := engine.GetLazyData(equipInfo.Equip+".png", false)
-	if err != nil {
-		return nil, err
-	}
-	equipPic, _, err := image.Decode(bytes.NewReader(getAvatar))
-	if err != nil {
-		return nil, err
-	}
 	picDy := float64(backDY) - 10 - titleH*2
-	equipPic = factory.Size(equipPic, int(picDy)-10, int(picDy)-10).Image()
+	// 装备图片缺失/下载失败时使用占位图，不能因为一张图标让整个背包生成失败
+	// （线上常见：data/McFish 只有 articlesInfo.json，png 懒加载受网络影响）。
+	getAvatar, imgErr := loadEquipImage(equipInfo.Equip)
+	var equipPic image.Image
+	if imgErr != nil || len(getAvatar) == 0 {
+		if imgErr != nil {
+			logrus.Warnf("[mcfish] 读取装备图片 %s.png 失败，使用占位图: %v", equipInfo.Equip, imgErr)
+		}
+		equipPic = equipPlaceholder(int(picDy)-10, int(picDy)-10)
+	} else {
+		decoded, _, decErr := image.Decode(bytes.NewReader(getAvatar))
+		if decErr != nil {
+			logrus.Warnf("[mcfish] 解码装备图片 %s.png 失败，使用占位图: %v", equipInfo.Equip, decErr)
+			equipPic = equipPlaceholder(int(picDy)-10, int(picDy)-10)
+		} else {
+			equipPic = factory.Size(decoded, int(picDy)-10, int(picDy)-10).Image()
+		}
+	}
 	canvas.DrawImage(equipPic, 10, 10+int(titleH)*2)
 
 	// 放字
@@ -359,7 +398,22 @@ func drawEquipInfoBlock(equipInfo equip, fontdata []byte) (image.Image, error) {
 	canvas.SetRGB255(150, 150, 150)
 	canvas.Fill()
 	canvas.SetRGB255(0, 0, 0)
-	durableW := barW * float64(equipInfo.Durable) / float64(durationList[equipInfo.Equip])
+	// 防御 durationList 缺失/为 0 时出现除零（NaN 会让耐久条绘制异常）。
+	maxDurable := durationList[equipInfo.Equip]
+	if maxDurable <= 0 {
+		maxDurable = equipInfo.Durable
+	}
+	if maxDurable <= 0 {
+		maxDurable = 1
+	}
+	durableRatio := float64(equipInfo.Durable) / float64(maxDurable)
+	if durableRatio < 0 {
+		durableRatio = 0
+	}
+	if durableRatio > 1 {
+		durableRatio = 1
+	}
+	durableW := barW * durableRatio
 	canvas.DrawRectangle(textDx+textW+5, textDy, durableW, textH*1.2)
 	canvas.SetRGB255(102, 102, 102)
 	canvas.Fill()

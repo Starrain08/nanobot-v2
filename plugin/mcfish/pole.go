@@ -361,12 +361,23 @@ func init() {
 			ctx.SendChain(message.Text("[ERROR at pole.go.10]:", err))
 			return
 		}
-		maxCount := len(articles)
-		if maxCount < 3 {
+		// 按实际数量展开可用材料：道具行可能 Number>1（例如一次合成多个同属性鱼竿）。
+		totalCount := 0
+		unitIndices := make([]int, 0, len(articles))
+		for i, info := range articles {
+			if info.Number <= 0 {
+				continue
+			}
+			totalCount += info.Number
+			for k := 0; k < info.Number; k++ {
+				unitIndices = append(unitIndices, i)
+			}
+		}
+		if totalCount < 3 {
 			ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text("你的合成材料不足"))
 			return
 		}
-		poles := make([]equip, 0, maxCount)
+		poles := make([]equip, 0, len(articles))
 		for _, info := range articles {
 			poleInfo := strings.Split(info.Other, "/")
 			durable, _ := strconv.Atoi(poleInfo[0])
@@ -382,17 +393,17 @@ func init() {
 				Favor:       favorLevel,
 			})
 		}
-		list := []int{0, 1, 2}
+		list := append([]int(nil), unitIndices[:3]...)
 		check := false
-		if len(articles) > 3 {
+		if totalCount > 3 {
 			msg := make(message.Message, 0, 3+len(articles))
 			msg = append(msg, message.Text("找到以下鱼竿:\n"))
 			for i, info := range poles {
 				msg = append(msg, message.Text("[", i, "] ", info.Equip, " : 耐", info.Durable, "/修", info.Maintenance,
-					"/诱", enchantLevel[info.Induce], "/眷顾", enchantLevel[info.Favor], "\n"))
+					"/诱", enchantLevel[info.Induce], "/眷顾", enchantLevel[info.Favor], "  数量:", articles[i].Number, "\n"))
 			}
 			msg = append(msg, message.Text("————————\n"))
-			msg = append(msg, message.Text("- 输入3个序号进行合成(用空格分割)\n"))
+			msg = append(msg, message.Text("- 输入3个序号进行合成(用空格分割，可重复选择同一序号消耗数量)\n"))
 			msg = append(msg, message.Text("- 输入“取消”，终止本次合成\n"))
 			msg = append(msg, message.Text("- 输入“梭哈“，合成所有鱼竿"))
 			ctx.Send(message.ReplyWithMessage(ctx.Event.MessageID, msg...))
@@ -419,52 +430,62 @@ func init() {
 						return
 					}
 					if nextcmd == "梭哈" {
-						totalBatches := maxCount / 3
+						totalBatches := totalCount / 3
 						success := 0
 						fail := 0
+						remaining := make([]int, len(articles))
+						for i := range articles {
+							remaining[i] = articles[i].Number
+						}
+						newRods := make([]article, 0, totalBatches)
+						cursor := 0
 						for batch := 0; batch < totalBatches; batch++ {
-							base := batch * 3
-							indices := []int{base, base + 1, base + 2}
+							indices := unitIndices[cursor : cursor+3]
+							cursor += 3
 							sumInduce := 0
 							sumFavor := 0
 							for _, idx := range indices {
 								sumInduce += poles[idx].Induce
 								sumFavor += poles[idx].Favor
+								remaining[idx]--
 							}
 							avgInduce := sumInduce / 3
 							avgFavor := sumFavor / 3
-							for _, idx := range indices {
-								thingInfo := articles[idx]
-								thingInfo.Number = 0
-								err = dbdata.updateUserThingInfo(uid, thingInfo)
-								if err != nil {
-									ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))
-									return
-								}
-							}
 							if rand.Intn(100) < 90 {
 								attribute := strconv.Itoa(durationList[thingName]) + "/0/" + strconv.Itoa(avgInduce) + "/" + strconv.Itoa(avgFavor)
-								newthing := article{
-									Duration: time.Now().Unix() + int64(batch*10),
+								newRods = append(newRods, article{
+									Duration: time.Now().UnixNano() + int64(batch),
 									Type:     "pole",
 									Name:     thingName,
 									Number:   1,
 									Other:    attribute,
-								}
-								err = dbdata.updateUserThingInfo(uid, newthing)
-								if err != nil {
-									ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))
-									return
-								}
+								})
 								success++
 							} else {
 								fail++
 							}
 						}
-						remaining := maxCount % 3
+						// 写回被消耗的材料（只扣实际用量，不整行清空）
+						for i, info := range articles {
+							if remaining[i] == info.Number {
+								continue
+							}
+							info.Number = remaining[i]
+							if err := dbdata.updateUserThingInfo(uid, info); err != nil {
+								ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))
+								return
+							}
+						}
+						for _, rod := range newRods {
+							if err := dbdata.updateUserThingInfo(uid, rod); err != nil {
+								ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))
+								return
+							}
+						}
+						remainingCount := totalCount % 3
 						msgText := "合成完成，成功：" + strconv.Itoa(success) + " 个，失败：" + strconv.Itoa(fail) + " 个"
-						if remaining > 0 {
-							msgText += "，剩余 " + strconv.Itoa(remaining) + " 根材料未参与合成"
+						if remainingCount > 0 {
+							msgText += "，剩余 " + strconv.Itoa(remainingCount) + " 根材料未参与合成"
 						}
 						ctx.Send(
 							message.ReplyWithMessage(ctx.Event.MessageID,
@@ -474,6 +495,10 @@ func init() {
 						return
 					}
 					chooseList := strings.Split(nextcmd, " ")
+					if len(chooseList) != 3 {
+						ctx.SendChain(message.Text("请输入3个序号(用空格分割)"))
+						continue
+					}
 					first, err := strconv.Atoi(chooseList[0])
 					if err != nil {
 						ctx.SendChain(message.Text("[ERROR at pole.go.11.1]:", err))
@@ -490,12 +515,21 @@ func init() {
 						return
 					}
 					list = []int{first, second, third}
-					if first == second || first == third || second == third {
-						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("[0]请输入正确的序号\n", list))
-						continue
+					bad := false
+					used := make(map[int]int, 3)
+					for _, idx := range list {
+						if idx < 0 || idx >= len(articles) {
+							bad = true
+							break
+						}
+						used[idx]++
+						if used[idx] > articles[idx].Number {
+							bad = true
+							break
+						}
 					}
-					if first >= maxCount || second >= maxCount || third >= maxCount {
-						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("[", maxCount, "]请输入正确的序号\n", list))
+					if bad {
+						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("请输入正确的序号（不能超过该序号的数量）\n", list))
 						continue
 					}
 					check = true
@@ -508,16 +542,20 @@ func init() {
 		upgradeNum := len(list)
 		favorLevel := 0
 		induceLevel := 0
+		used := make(map[int]int, 3)
 		for _, index := range list {
+			used[index]++
+			favorLevel += poles[index].Favor
+			induceLevel += poles[index].Induce
+		}
+		for index, n := range used {
 			thingInfo := articles[index]
-			thingInfo.Number = 0
+			thingInfo.Number -= n
 			err = dbdata.updateUserThingInfo(uid, thingInfo)
 			if err != nil {
 				ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))
 				return
 			}
-			favorLevel += poles[index].Favor
-			induceLevel += poles[index].Induce
 		}
 		if rand.Intn(100) >= 90 {
 			ctx.Send(
@@ -529,16 +567,15 @@ func init() {
 		}
 		attribute := strconv.Itoa(durationList[thingName]) + "/0/" + strconv.Itoa(induceLevel/upgradeNum) + "/" + strconv.Itoa(favorLevel/upgradeNum)
 		newthing := article{
-			Duration: time.Now().Unix(),
+			Duration: time.Now().UnixNano(),
 			Type:     "pole",
 			Name:     thingName,
 			Number:   1,
 			Other:    attribute,
 		}
-		// 代码未对article.Number>1的情况做处理，直接生成多个Number=1的鱼竿
 		for i := 0; i < upgradeNum/3; i++ {
-			// 使用时间戳作为主键，增加固定值避免主键冲突
-			newthing.Duration += int64(i * 10)
+			// 使用纳秒时间戳作为主键，增加固定值避免主键冲突
+			newthing.Duration += int64(i)
 			err = dbdata.updateUserThingInfo(uid, newthing)
 			if err != nil {
 				ctx.SendChain(message.Text("[ERROR at pole.go.12]:", err))

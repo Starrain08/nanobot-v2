@@ -29,10 +29,11 @@ var (
 		if refresh && timeNow == time.Now().Day() {
 			return true
 		}
-		refresh, err := dbdata.refreshStroeInfo()
+		var err error
+		refresh, err = dbdata.refreshStroeInfo()
 		if err != nil {
 			ctx.SendChain(message.Text("[ERROR at store.go.1]:", err))
-			return refresh
+			return false
 		}
 		timeNow = time.Now().Day()
 		return refresh
@@ -615,10 +616,10 @@ func init() {
 		newCommodity := article{}
 		if strings.Contains(thingName, "竿") || thingName == "三叉戟" {
 			newCommodity = article{
-				Duration: time.Now().Unix(),
+				Duration: time.Now().UnixNano(),
 				Type:     thing.Type,
 				Name:     thing.Name,
-				Number:   1,
+				Number:   number,
 				Other:    thing.Other,
 			}
 			if thingName == "初始木竿" {
