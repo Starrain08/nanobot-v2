@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestEnsureMcFishCacheFullThenUpdate(t *testing.T) {
@@ -106,5 +107,40 @@ func TestEnsureMcFishCacheFullThenUpdate(t *testing.T) {
 	fetchMcFishRemote = func(name string) ([]byte, error) { return nil, errors.New("offline") }
 	if _, err := syncMcFishCache(); err != nil {
 		t.Fatalf("离线时应回退本地缓存: %v", err)
+	}
+}
+
+func TestMcFishCacheCheckThrottleAndPersistence(t *testing.T) {
+	oldRoot, oldFetch := mcFishCacheRoot, fetchMcFishRemote
+	oldLast := lastCacheCheck.Load()
+	t.Cleanup(func() {
+		mcFishCacheRoot, fetchMcFishRemote = oldRoot, oldFetch
+		lastCacheCheck.Store(oldLast)
+	})
+	root := t.TempDir()
+	mcFishCacheRoot = func() string { return filepath.Join(root, "data") }
+
+	// 距上次检查不足 6 小时：schedule 不应触发远端请求。
+	fetches := 0
+	mu := sync.Mutex{}
+	fetchMcFishRemote = func(name string) ([]byte, error) {
+		mu.Lock()
+		fetches++
+		mu.Unlock()
+		return nil, errors.New("should not be called")
+	}
+	now := time.Now().Unix()
+	recordMcFishLastCheck(now)
+	if got := loadMcFishLastCheck(); got != now {
+		t.Fatalf("lastCheck = %d, want %d", got, now)
+	}
+	lastCacheCheck.Store(now)
+	scheduleMcFishCacheCheck()
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	got := fetches
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("6 小时内仍触发了 %d 次远端检查", got)
 	}
 }

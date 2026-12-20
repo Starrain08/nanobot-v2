@@ -45,6 +45,7 @@ var (
 
 type mcFishCacheManifest struct {
 	LastFullRefresh time.Time `json:"last_full_refresh"`
+	LastCheck       int64     `json:"last_check,omitempty"` // 上次访问远端 articlesInfo.json 的 Unix 秒
 	Files           []string  `json:"files,omitempty"`
 }
 
@@ -102,8 +103,8 @@ func mcFishCacheFiles(info *jsonInfo) []string {
 	return out
 }
 
-// ensureMcFishCache 一次触发全量缓存；已有缓存时直接使用，只做轻量更新检查：
-//   - 每次首次触发/启动：拉一次 articlesInfo.json（小文件）对比本地；
+// syncMcFishCache 一次触发全量缓存；已有缓存时直接使用，只做轻量更新检查：
+//   - 最多每 6 小时拉一次 articlesInfo.json（小文件）对比本地；
 //     有变化则写回并强制刷新全部图片；无变化则只补齐缺失文件；
 //   - 每 24 小时做一次全量刷新，覆盖仅图片更新的情况；
 //   - 离线/下载失败时使用本地已有缓存，不阻塞插件运行。
@@ -173,8 +174,11 @@ func syncMcFishCache() (metaChanged bool, err error) {
 	}
 	wg.Wait()
 	if failed.Load() == 0 {
-		now := mcFishCacheManifest{LastFullRefresh: time.Now(), Files: files}
-		if b, err := json.Marshal(now); err == nil {
+		mf.LastFullRefresh = time.Now()
+		mf.Files = files
+	}
+	if failed.Load() == 0 {
+		if b, err := json.Marshal(mf); err == nil {
 			_ = writeMcFishCache(mcfishCacheManifest, b)
 		}
 	} else if fullRefresh {
@@ -224,21 +228,49 @@ var (
 	pendingReload     atomic.Bool
 )
 
-const mcfishCacheCheckInterval = time.Minute
+// 远端 articlesInfo.json 的检查间隔：数据更新频率低，没必要频繁请求镜像。
+const mcfishCacheCheckInterval = 6 * time.Hour
 
-// scheduleMcFishCacheCheck 在后台按间隔检查 articlesInfo.json 是否有更新；
+// loadMcFishLastCheck 读取持久化的上次检查时间，避免 bot 重启后立刻再次访问远端。
+func loadMcFishLastCheck() int64 {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	var mf mcFishCacheManifest
+	if b, err := readMcFishCache(mcfishCacheManifest); err == nil {
+		_ = json.Unmarshal(b, &mf)
+	}
+	return mf.LastCheck
+}
+
+// recordMcFishLastCheck 持久化本次检查时间（成功或失败都记录，避免离线时每次触发都重试）。
+func recordMcFishLastCheck(ts int64) {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	var mf mcFishCacheManifest
+	if b, err := readMcFishCache(mcfishCacheManifest); err == nil {
+		_ = json.Unmarshal(b, &mf)
+	}
+	mf.LastCheck = ts
+	if b, err := json.Marshal(mf); err == nil {
+		_ = writeMcFishCache(mcfishCacheManifest, b)
+	}
+}
+
+// scheduleMcFishCacheCheck 在后台按间隔（默认 6 小时）检查 articlesInfo.json 是否有更新；
 // 有更新时刷新缓存文件并标记 pendingReload，由下一次 getdb 安全重载内存数据。
 func scheduleMcFishCacheCheck() {
-	if time.Now().Unix()-lastCacheCheck.Load() < int64(mcfishCacheCheckInterval.Seconds()) {
+	now := time.Now().Unix()
+	if now-lastCacheCheck.Load() < int64(mcfishCacheCheckInterval.Seconds()) {
 		return
 	}
 	if !cacheCheckRunning.CompareAndSwap(false, true) {
 		return
 	}
+	lastCacheCheck.Store(now)
 	go func() {
 		defer cacheCheckRunning.Store(false)
-		lastCacheCheck.Store(time.Now().Unix())
 		changed, err := syncMcFishCache()
+		recordMcFishLastCheck(now)
 		if err != nil {
 			logrus.Warnf("[mcfish] 检查缓存更新失败: %v", err)
 			return

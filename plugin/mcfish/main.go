@@ -175,8 +175,8 @@ var (
 				ctx.SendChain(message.Text("[ERROR] 钓鱼数据初始化失败（需要联网下载一次）：", err))
 				return false
 			}
-			// 首次触发立即在后台触发一次全量缓存/更新检查，不阻塞首条命令。
-			lastCacheCheck.Store(0)
+			// 从持久化记录恢复上次远端检查时间：距上次不足 6 小时则直接使用本地缓存。
+			lastCacheCheck.Store(loadMcFishLastCheck())
 			dbReady = true
 		}
 		dbMu.Unlock()
