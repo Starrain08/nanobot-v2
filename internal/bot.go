@@ -109,8 +109,9 @@ type Bot struct {
 	mediaMu sync.RWMutex
 	media   map[string]mediaEntry
 
-	mediaImgMu  sync.RWMutex
-	mediaImages map[string]mediaImageEntry
+	mediaImgMu    sync.RWMutex
+	mediaImages   map[string]mediaImageEntry
+	mediaInflight map[string]*mediaUploadCall
 
 	createdAt time.Time
 
@@ -183,27 +184,28 @@ func New(cfg Config) (*Bot, error) {
 	}
 	tm := NewTokenManager(cfg.AppID, cfg.Secret, cfg.BaseURL, nil)
 	b := &Bot{
-		cfg:          cfg,
-		log:          log,
-		api:          NewClient(cfg.BaseURL, tm),
-		token:        tm,
-		ids:          ids,
-		win:          NewWindow(),
-		caps:         NewCaps(),
-		iacts:        newInteractionAcks(),
-		interactions: make(map[int64]string, 8),
-		ihits:        make(map[int64]InteractionHit, 8),
-		lastEvents:   make(map[int64]eventRef, 8),
-		trace:        newEventTraceRing(),
-		evseq:        make(map[string]eventSeq, 16),
-		seenEv:       make(map[string]time.Time, 64),
-		selfID:       SelfIDOf(cfg.AppID),
-		events:       make(chan []byte, 256),
-		done:         make(chan struct{}),
-		routes:       make(map[int64]route, 256),
-		groups:       make(map[int64]string, 64),
-		media:        make(map[string]mediaEntry, 64),
-		mediaImages:  make(map[string]mediaImageEntry, 32),
+		cfg:           cfg,
+		log:           log,
+		api:           NewClient(cfg.BaseURL, tm),
+		token:         tm,
+		ids:           ids,
+		win:           NewWindow(),
+		caps:          NewCaps(),
+		iacts:         newInteractionAcks(),
+		interactions:  make(map[int64]string, 8),
+		ihits:         make(map[int64]InteractionHit, 8),
+		lastEvents:    make(map[int64]eventRef, 8),
+		trace:         newEventTraceRing(),
+		evseq:         make(map[string]eventSeq, 16),
+		seenEv:        make(map[string]time.Time, 64),
+		selfID:        SelfIDOf(cfg.AppID),
+		events:        make(chan []byte, 256),
+		done:          make(chan struct{}),
+		routes:        make(map[int64]route, 256),
+		groups:        make(map[int64]string, 64),
+		media:         make(map[string]mediaEntry, 64),
+		mediaImages:   make(map[string]mediaImageEntry, 32),
+		mediaInflight: make(map[string]*mediaUploadCall, 4),
 	}
 	b.intents.Store(int64(cfg.Intents))
 	b.createdAt = time.Now()

@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/wdvxdr1123/ZeroBot/message"
 
@@ -303,5 +305,72 @@ func TestMediaImageGoneInvalidatesCache(t *testing.T) {
 	})
 	if after != before+1 {
 		t.Fatalf("40035008 后仍复用了旧缓存: prepares %d -> %d", before, after)
+	}
+}
+
+// 同一张图被并发解析时只应上传一次，避免重复占用素材库配额。
+func TestConcurrentResolveSameImageUploadsOnce(t *testing.T) {
+	b, fp := newTestBot(t)
+	data := pngBytes(48)
+	ctx := context.Background()
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := b.ResolveMediaImage(ctx, "same.png", data); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("resolve: %v", err)
+	}
+	prepares := fp.Count(func(r fakeplatform.Request) bool {
+		return strings.HasSuffix(r.Path, "/media-images/prepare")
+	})
+	if prepares != 1 {
+		t.Fatalf("同一张图并发上传了 %d 次，want 1", prepares)
+	}
+}
+
+// 刷新用量时顺带清理本地缓存中平台已不存在的引用。
+func TestRefreshMediaUsagePrunesStaleCache(t *testing.T) {
+	b, _ := newTestBot(t)
+	ctx := context.Background()
+	data := pngBytes(40)
+	if _, err := b.ResolveMediaImage(ctx, "chart.png", data); err != nil {
+		t.Fatal(err)
+	}
+	b.mediaImgMu.Lock()
+	b.mediaImages["stale-key"] = mediaImageEntry{
+		URL: "qqbot-media://image/v1/gone", ID: "img_gone",
+		Expire: time.Now().Add(time.Hour), TTL: time.Hour,
+		Created: time.Now().Add(-time.Hour),
+	}
+	b.mediaImgMu.Unlock()
+	if _, err := b.RefreshMediaUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.mediaImgMu.RLock()
+	_, stale := b.mediaImages["stale-key"]
+	size := len(b.mediaImages)
+	b.mediaImgMu.RUnlock()
+	if stale || size != 1 {
+		t.Fatalf("stale cache not pruned: stale=%v size=%d", stale, size)
+	}
+}
+
+func TestImageContentTypeRejectsExtensionMismatch(t *testing.T) {
+	jpeg := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'}
+	if _, err := imageContentType("wrong.png", jpeg); err == nil {
+		t.Fatal("JPEG bytes with .png extension should be rejected")
+	}
+	if ct, err := imageContentType("ok.jpg", jpeg); err != nil || ct != "image/jpeg" {
+		t.Fatalf("ct=%q err=%v", ct, err)
 	}
 }

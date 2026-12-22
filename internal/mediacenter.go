@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -81,9 +82,17 @@ type MediaImageList struct {
 // mediaImageEntry caches a qqbot-media reference until its sliding TTL ends
 // (90 days, refreshed each time a message references it).
 type mediaImageEntry struct {
-	URL    string
-	ID     string
-	Expire time.Time
+	URL     string
+	ID      string
+	Expire  time.Time
+	TTL     time.Duration // 平台滑动 TTL，每次被引用后本地也顺延
+	Created time.Time     // 写入本地缓存的时间，供清点时避免误删并发新条目
+}
+
+type mediaUploadCall struct {
+	done chan struct{}
+	url  string
+	err  error
 }
 
 // ResolveMediaImage returns the qqbot-media reference for data, uploading it on
@@ -99,13 +108,45 @@ func (b *Bot) ResolveMediaImage(ctx context.Context, fileName string, data []byt
 	sum := md5.Sum(data)
 	key := hex.EncodeToString(sum[:])
 
-	b.mediaImgMu.RLock()
-	ent, ok := b.mediaImages[key]
-	b.mediaImgMu.RUnlock()
-	if ok && time.Now().Before(ent.Expire) {
-		return ent.URL, nil
-	}
+	for {
+		now := time.Now()
+		b.mediaImgMu.Lock()
+		if ent, ok := b.mediaImages[key]; ok && now.Before(ent.Expire) {
+			// 平台 TTL 会随消息引用滑动；本地也同步顺延，避免仍有效的图被重复上传。
+			if ent.TTL > 0 {
+				ent.Expire = now.Add(ent.TTL)
+				b.mediaImages[key] = ent
+			}
+			url := ent.URL
+			b.mediaImgMu.Unlock()
+			return url, nil
+		}
+		if call, ok := b.mediaInflight[key]; ok {
+			b.mediaImgMu.Unlock()
+			select {
+			case <-call.done:
+				return call.url, call.err
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		// 同一张图并发解析时只允许一个 goroutine 真正上传，避免重复占用素材库配额。
+		call := &mediaUploadCall{done: make(chan struct{})}
+		b.mediaInflight[key] = call
+		b.mediaImgMu.Unlock()
 
+		url, err := b.resolveMediaUpload(ctx, fileName, data, sum, key)
+
+		b.mediaImgMu.Lock()
+		call.url, call.err = url, err
+		delete(b.mediaInflight, key)
+		close(call.done)
+		b.mediaImgMu.Unlock()
+		return url, err
+	}
+}
+
+func (b *Bot) resolveMediaUpload(ctx context.Context, fileName string, data []byte, sum [16]byte, key string) (string, error) {
 	// P2：用量到水位先主动清理，给这次上传腾出空间。
 	b.ensureMediaHeadroom(ctx)
 
@@ -117,16 +158,32 @@ func (b *Bot) ResolveMediaImage(ctx context.Context, fileName string, data []byt
 	if ttl <= 0 {
 		ttl = 90 * 24 * 3600
 	}
+	ttlDur := time.Duration(ttl) * time.Second
+	now := time.Now()
 	b.mediaImgMu.Lock()
-	if len(b.mediaImages) > mediaImageQuota*2 {
-		now := time.Now()
+	if len(b.mediaImages) >= mediaImageQuota*2 {
+		now0 := time.Now()
 		for k, v := range b.mediaImages {
-			if now.After(v.Expire) {
+			if !v.Expire.IsZero() && now0.After(v.Expire) {
 				delete(b.mediaImages, k)
 			}
 		}
+		// 如果仍超过上限，淘汰过期时间最早（最久未用）的条目，防止 map 无限增长。
+		for len(b.mediaImages) >= mediaImageQuota*2 {
+			var oldestKey string
+			var oldest time.Time
+			for k, v := range b.mediaImages {
+				if oldestKey == "" || v.Expire.Before(oldest) {
+					oldestKey, oldest = k, v.Expire
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(b.mediaImages, oldestKey)
+		}
 	}
-	b.mediaImages[key] = mediaImageEntry{URL: url, ID: id, Expire: time.Now().Add(time.Duration(ttl) * time.Second)}
+	b.mediaImages[key] = mediaImageEntry{URL: url, ID: id, Expire: now.Add(ttlDur), TTL: ttlDur, Created: now}
 	b.mediaImgMu.Unlock()
 	return url, nil
 }
@@ -187,7 +244,7 @@ func (b *Bot) ListMediaImages(ctx context.Context, cursor string) (*MediaImageLi
 	var out MediaImageList
 	path := "/v2/media-images"
 	if cursor != "" {
-		path += "?cursor=" + cursor
+		path += "?cursor=" + url.QueryEscape(cursor)
 	}
 	if err := b.api.Do(ctx, "GET", path, nil, &out); err != nil {
 		return nil, err
@@ -212,12 +269,17 @@ func (b *Bot) forgetMediaID(imageID string) {
 // pruneMediaCache 在拿到平台素材库全量列表后，清掉本地缓存里平台已不存在的
 // 引用（可能被配额清理、过期或从其他客户端删除），避免再发出失效的
 // qqbot-media:// 引用导致 Markdown 图片裂图。
-func (b *Bot) pruneMediaCache(valid map[string]struct{}) {
+func (b *Bot) pruneMediaCache(valid map[string]struct{}, listStarted time.Time) {
 	b.mediaImgMu.Lock()
 	for k, v := range b.mediaImages {
-		if _, ok := valid[v.ID]; !ok {
-			delete(b.mediaImages, k)
+		if _, ok := valid[v.ID]; ok {
+			continue
 		}
+		// 清理列表返回前新上传的条目可能还不在列表里，不能误删。
+		if !v.Created.IsZero() && !v.Created.Before(listStarted) {
+			continue
+		}
+		delete(b.mediaImages, k)
 	}
 	b.mediaImgMu.Unlock()
 }
@@ -243,19 +305,34 @@ func (b *Bot) DeleteMediaImage(ctx context.Context, imageID string) error {
 // imageContentType picks the MIME type the platform accepts (png/jpeg/gif/webp),
 // preferring the extension and falling back to content sniffing.
 func imageContentType(fileName string, data []byte) (string, error) {
-	switch strings.ToLower(filepath.Ext(fileName)) {
+	ext := strings.ToLower(filepath.Ext(fileName))
+	byExt := ""
+	switch ext {
 	case ".png":
-		return "image/png", nil
+		byExt = "image/png"
 	case ".jpg", ".jpeg":
-		return "image/jpeg", nil
+		byExt = "image/jpeg"
 	case ".gif":
-		return "image/gif", nil
+		byExt = "image/gif"
 	case ".webp":
-		return "image/webp", nil
+		byExt = "image/webp"
 	}
-	switch ct := http.DetectContentType(data); ct {
+	// 以实际字节判断格式；filename 的扩展名必须与内容一致，否则 prepare 可能拒绝
+	// 或把错误格式的字节按错误 content_type 存进素材库。
+	sniffed := http.DetectContentType(data)
+	switch sniffed {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return ct, nil
+	default:
+		sniffed = ""
+	}
+	if byExt != "" {
+		if sniffed != "" && sniffed != byExt {
+			return "", fmt.Errorf("nb: image extension %q does not match content type %q", ext, sniffed)
+		}
+		return byExt, nil
+	}
+	if sniffed != "" {
+		return sniffed, nil
 	}
 	return "", fmt.Errorf("nb: unsupported image type %q (png/jpeg/gif/webp only)", fileName)
 }

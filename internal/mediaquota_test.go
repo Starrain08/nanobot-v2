@@ -287,3 +287,12 @@ func TestMediaImageListAcceptsStringTimestamps(t *testing.T) {
 		t.Fatalf("created=%d expires=%d", l.Images[0].CreatedAt, l.Images[0].ExpiresAt)
 	}
 }
+
+// 配置的 media_quota 只能收紧，不能超过平台硬上限 100。
+func TestMediaQuotaClampedToPlatformMax(t *testing.T) {
+	b, _ := newQuotaBot(t, 200)
+	u := b.MediaUsage()
+	if u.Quota != 100 || u.HighWater != 85 || u.Target != 70 || u.HardTarget != 60 {
+		t.Fatalf("clamped watermarks = %+v", u)
+	}
+}

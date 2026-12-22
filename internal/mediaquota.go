@@ -59,9 +59,10 @@ type MediaUsage struct {
 // MediaUsage 返回当前用量快照（不会发起网络请求）。
 func (b *Bot) MediaUsage() MediaUsage {
 	quota := b.mediaQuota()
+	total := b.mediaTotal.Load()
 	return MediaUsage{
-		Known:       b.mediaTotal.Load() >= 0,
-		Total:       int(b.mediaTotal.Load()),
+		Known:       total >= 0,
+		Total:       int(total),
 		Quota:       quota,
 		HighWater:   b.mediaWatermark(defaultMediaHighWater),
 		Target:      b.mediaWatermark(defaultMediaTarget),
@@ -73,10 +74,15 @@ func (b *Bot) MediaUsage() MediaUsage {
 
 // mediaQuota 返回配置的上限。
 func (b *Bot) mediaQuota() int {
-	if b.cfg.MediaQuota > 0 {
-		return b.cfg.MediaQuota
+	q := b.cfg.MediaQuota
+	if q <= 0 {
+		q = defaultMediaQuota
 	}
-	return defaultMediaQuota
+	// 平台硬上限是 100，配置不能把它放大；配置只用于主动收紧阈值。
+	if q > mediaImageQuota {
+		q = mediaImageQuota
+	}
+	return q
 }
 
 // mediaWatermark 把比例换算成张数。
@@ -92,13 +98,21 @@ func (b *Bot) mediaWatermark(ratio float64) int {
 	return n
 }
 
-// refreshMediaTotal 向平台校准当前有效图片数。
+// refreshMediaTotal 向平台校准当前有效图片数，并清掉本地缓存中平台已不存在的条目。
 func (b *Bot) refreshMediaTotal(ctx context.Context) error {
-	list, err := b.ListMediaImages(ctx, "")
+	listStarted := time.Now()
+	items, total, err := b.listAllMedia(ctx)
 	if err != nil {
 		return err
 	}
-	b.mediaTotal.Store(int64(list.Total))
+	valid := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if it.ID != "" {
+			valid[it.ID] = struct{}{}
+		}
+	}
+	b.pruneMediaCache(valid, listStarted)
+	b.mediaTotal.Store(int64(total))
 	b.mediaRefreshed.Store(time.Now().Unix())
 	return nil
 }
@@ -195,6 +209,7 @@ func (b *Bot) sweepMedia(ctx context.Context, target int) (evicted int, err erro
 		return 0, nil
 	}
 
+	listStarted := time.Now()
 	items, total, err := b.listAllMedia(ctx)
 	if err != nil {
 		return 0, err
@@ -205,7 +220,7 @@ func (b *Bot) sweepMedia(ctx context.Context, target int) (evicted int, err erro
 			valid[it.ID] = struct{}{}
 		}
 	}
-	b.pruneMediaCache(valid)
+	b.pruneMediaCache(valid, listStarted)
 	b.mediaTotal.Store(int64(total))
 	b.mediaRefreshed.Store(time.Now().Unix())
 	if total <= target {
@@ -306,7 +321,11 @@ func (b *Bot) uploadWithQuotaGuard(ctx context.Context, fileName string, data []
 	if serr != nil {
 		return "", "", 0, fmt.Errorf("%w: %v", ErrMediaQuota, serr)
 	}
-	url, id, ttl, err = b.uploadMediaImage(ctx, fileName, data, sum)
+	// 清理可能耗掉了调用方 ctx 的大部分预算；重试上传用独立超时，避免清理成功后
+	// 仍因 context deadline exceeded 失败。
+	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer rcancel()
+	url, id, ttl, err = b.uploadMediaImage(rctx, fileName, data, sum)
 	if err != nil {
 		if isMediaQuotaErr(err) {
 			return "", "", 0, fmt.Errorf("%w: 清理后仍然超限", ErrMediaQuota)
