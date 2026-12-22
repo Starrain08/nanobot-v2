@@ -245,3 +245,63 @@ func TestMarkdownImageUsesMediaReference(t *testing.T) {
 		t.Fatalf("snippet must not embed base64: %q", snippet)
 	}
 }
+
+// 素材库被配额清理/删除后，本地内存缓存必须失效，否则仍会发出已删除的
+// qqbot-media:// 引用，客户端表现为图片裂图。
+func TestMediaImageReuploadsAfterDelete(t *testing.T) {
+	b, fp := newTestBot(t)
+	ctx := context.Background()
+	data := pngBytes(40)
+	if _, err := b.ResolveMediaImage(ctx, "chart.png", data); err != nil {
+		t.Fatal(err)
+	}
+	list, err := b.ListMediaImages(ctx, "")
+	if err != nil || len(list.Images) == 0 {
+		t.Fatalf("list: %v %+v", err, list)
+	}
+	if err := b.DeleteMediaImage(ctx, list.Images[0].ImageID); err != nil {
+		t.Fatal(err)
+	}
+	before := fp.Count(func(r fakeplatform.Request) bool {
+		return strings.HasSuffix(r.Path, "/media-images/prepare")
+	})
+	if _, err := b.ResolveMediaImage(ctx, "chart.png", data); err != nil {
+		t.Fatal(err)
+	}
+	after := fp.Count(func(r fakeplatform.Request) bool {
+		return strings.HasSuffix(r.Path, "/media-images/prepare")
+	})
+	if after != before+1 {
+		t.Fatalf("删除后仍复用了旧缓存: prepares %d -> %d", before, after)
+	}
+}
+
+// 平台侧已经不存在（40035008）时删除接口会返错，但本地缓存也必须清掉。
+func TestMediaImageGoneInvalidatesCache(t *testing.T) {
+	b, fp := newTestBot(t)
+	fp.FailDeletes = true
+	ctx := context.Background()
+	data := pngBytes(48)
+	if _, err := b.ResolveMediaImage(ctx, "chart.png", data); err != nil {
+		t.Fatal(err)
+	}
+	list, err := b.ListMediaImages(ctx, "")
+	if err != nil || len(list.Images) == 0 {
+		t.Fatalf("list: %v %+v", err, list)
+	}
+	if err := b.DeleteMediaImage(ctx, list.Images[0].ImageID); err == nil {
+		t.Fatal("expected 40035008 error")
+	}
+	before := fp.Count(func(r fakeplatform.Request) bool {
+		return strings.HasSuffix(r.Path, "/media-images/prepare")
+	})
+	if _, err := b.ResolveMediaImage(ctx, "chart.png", data); err != nil {
+		t.Fatal(err)
+	}
+	after := fp.Count(func(r fakeplatform.Request) bool {
+		return strings.HasSuffix(r.Path, "/media-images/prepare")
+	})
+	if after != before+1 {
+		t.Fatalf("40035008 后仍复用了旧缓存: prepares %d -> %d", before, after)
+	}
+}

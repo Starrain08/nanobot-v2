@@ -199,6 +199,13 @@ func (b *Bot) sweepMedia(ctx context.Context, target int) (evicted int, err erro
 	if err != nil {
 		return 0, err
 	}
+	valid := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if it.ID != "" {
+			valid[it.ID] = struct{}{}
+		}
+	}
+	b.pruneMediaCache(valid)
 	b.mediaTotal.Store(int64(total))
 	b.mediaRefreshed.Store(time.Now().Unix())
 	if total <= target {

@@ -34,62 +34,11 @@ import (
 	"github.com/wdvxdr1123/ZeroBot/message"
 )
 
-// mediaRef 是已经上传到素材库的卡面引用，持久化后重启不必重新上传。
-type mediaRef struct {
-	URL    string `json:"url"`
-	W      int    `json:"w"`
-	H      int    `json:"h"`
-	Expire int64  `json:"expire"` // Unix 秒；0 表示不失效
-}
-
-var (
-	refsMu     sync.Mutex
-	refs       = make(map[string]mediaRef, 64)
-	refsLoaded bool
-)
-
-const refsPath = "data/Wife/media-refs.json"
-
-func loadRefs() {
-	refsMu.Lock()
-	defer refsMu.Unlock()
-	if refsLoaded {
-		return
-	}
-	refsLoaded = true
-	b, err := os.ReadFile(refsPath)
-	if err != nil {
-		return
-	}
-	_ = json.Unmarshal(b, &refs)
-}
-
-func cachedRef(card string) (mediaRef, bool) {
-	loadRefs()
-	refsMu.Lock()
-	defer refsMu.Unlock()
-	r, ok := refs[card]
-	if !ok || r.URL == "" {
-		return mediaRef{}, false
-	}
-	if r.Expire > 0 && time.Now().Unix() > r.Expire {
-		return mediaRef{}, false
-	}
-	return r, true
-}
-
-func storeRef(card string, r mediaRef) {
-	loadRefs()
-	refsMu.Lock()
-	refs[card] = r
-	data, _ := json.Marshal(refs)
-	refsMu.Unlock()
-	_ = os.MkdirAll(filepath.Dir(refsPath), 0o755)
-	tmp := refsPath + ".tmp"
-	if os.WriteFile(tmp, data, 0o644) == nil {
-		_ = os.Rename(tmp, refsPath)
-	}
-}
+// 说明：以前这里会把 qqbot-media:// 引用持久化到 data/Wife/media-refs.json，
+// 重启后直接复用。但素材库有 100 张上限，基座会在 85 张时按 expires_at 清理旧图；
+// 被清理后这份持久化引用就变成了失效链接，QQ 里表现为小概率裂图（本地卡面文件
+// 仍然正常）。现在不再持久化引用，统一由基座 ResolveMediaImage 的内存缓存兜底：
+// 缓存命中不重复上传，被基座清理时缓存同步失效，下次会自动重新上传。
 
 var (
 	cards []string
@@ -120,6 +69,8 @@ var (
 
 func init() {
 	_ = os.MkdirAll(engine.DataFolder()+"wives", 0o755)
+	// 旧版本留下的失效持久化引用文件，不再使用，顺手清理。
+	_ = os.Remove(filepath.Join("data", "Wife", "media-refs.json"))
 	// 启动后后台预热 wife.json + 全部卡面（对齐上游 data/Wife 预缓存的做法）。
 	go func() {
 		time.Sleep(8 * time.Second)
@@ -147,12 +98,6 @@ func init() {
 			} else {
 				msgText = fmt.Sprintf("今天的二次元老婆是~【%s】哒", card)
 			}
-			// 已上传过素材库：直接复用 qqbot-media:// 引用，连图片都不用下载。
-			if r, ok := cachedRef(card); ok {
-				ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID,
-					msgText+"\n\n"+nb.MarkdownImage("老婆", r.URL, r.W, r.H)))
-				return
-			}
 			data, err := wifeImage(card)
 			if err != nil {
 				logrus.Warnf("[wife] 配图获取失败 %s: %v", card, err)
@@ -178,8 +123,6 @@ func init() {
 				ref, err := b.ResolveMediaImage(uctx, fname, thumb)
 				cancel()
 				if err == nil {
-					storeRef(card, mediaRef{URL: ref, W: w, H: h,
-						Expire: time.Now().Add(90 * 24 * time.Hour).Unix()})
 					ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID,
 						msgText+"\n\n"+nb.MarkdownImage("老婆", ref, w, h)))
 					return

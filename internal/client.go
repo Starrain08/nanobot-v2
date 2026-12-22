@@ -151,9 +151,11 @@ func (c *Client) Do(ctx context.Context, method, path string, body interface{}, 
 		}
 		return fmt.Errorf("%s %s: http %d: %s", method, path, resp.StatusCode, truncate(raw, 300))
 	}
-	if len(raw) == 0 || out == nil {
+	if len(raw) == 0 {
 		return nil
 	}
+	// err_code 可能出现在任何 200 响应里，即使调用方不关心响应体（out==nil，
+	// 如 DELETE /media-images 这种管理接口）也必须先检查，否则错误会被吞掉。
 	var probe struct {
 		ErrCode int    `json:"err_code"`
 		Message string `json:"message"`
@@ -161,6 +163,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body interface{}, 
 	}
 	if json.Unmarshal(raw, &probe) == nil && probe.ErrCode != 0 {
 		return &EmbeddedError{ErrCode: probe.ErrCode, Message: probe.Message, TraceID: probe.TraceID}
+	}
+	if out == nil {
+		return nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("%s %s: decode: %w (body=%s)", method, path, err, truncate(raw, 300))

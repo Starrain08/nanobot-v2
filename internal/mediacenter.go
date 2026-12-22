@@ -195,15 +195,11 @@ func (b *Bot) ListMediaImages(ctx context.Context, cursor string) (*MediaImageLi
 	return &out, nil
 }
 
-// DeleteMediaImage frees one slot of the 100-image quota.
-func (b *Bot) DeleteMediaImage(ctx context.Context, imageID string) error {
+// forgetMediaID 只清理本地内存缓存，不发网络请求。
+func (b *Bot) forgetMediaID(imageID string) {
 	if imageID == "" {
-		return fmt.Errorf("nb: empty image_id")
+		return
 	}
-	if err := b.api.Do(ctx, "DELETE", "/v2/media-images/"+imageID+"/delete", nil, nil); err != nil {
-		return err
-	}
-	b.bumpMediaTotal(-1)
 	b.mediaImgMu.Lock()
 	for k, v := range b.mediaImages {
 		if v.ID == imageID {
@@ -211,6 +207,36 @@ func (b *Bot) DeleteMediaImage(ctx context.Context, imageID string) error {
 		}
 	}
 	b.mediaImgMu.Unlock()
+}
+
+// pruneMediaCache 在拿到平台素材库全量列表后，清掉本地缓存里平台已不存在的
+// 引用（可能被配额清理、过期或从其他客户端删除），避免再发出失效的
+// qqbot-media:// 引用导致 Markdown 图片裂图。
+func (b *Bot) pruneMediaCache(valid map[string]struct{}) {
+	b.mediaImgMu.Lock()
+	for k, v := range b.mediaImages {
+		if _, ok := valid[v.ID]; !ok {
+			delete(b.mediaImages, k)
+		}
+	}
+	b.mediaImgMu.Unlock()
+}
+
+// DeleteMediaImage frees one slot of the 100-image quota.
+func (b *Bot) DeleteMediaImage(ctx context.Context, imageID string) error {
+	if imageID == "" {
+		return fmt.Errorf("nb: empty image_id")
+	}
+	if err := b.api.Do(ctx, "DELETE", "/v2/media-images/"+imageID+"/delete", nil, nil); err != nil {
+		// 平台已返回 40035008（图片不存在）时，本地缓存里的同一张图也已经失效，
+		// 必须一并清掉；否则 ResolveMediaImage 之后仍会命中缓存返回死链。
+		if isMediaGoneErr(err) {
+			b.forgetMediaID(imageID)
+		}
+		return err
+	}
+	b.bumpMediaTotal(-1)
+	b.forgetMediaID(imageID)
 	return nil
 }
 
