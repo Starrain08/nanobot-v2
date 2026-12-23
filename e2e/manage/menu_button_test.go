@@ -92,6 +92,9 @@ func TestMenuIsButtons(t *testing.T) {
 		if md == nil || !strings.Contains(fmt.Sprint(md["content"]), "插件管理") {
 			t.Fatalf("markdown 正文不对: %s", string(r.Body))
 		}
+		if !strings.Contains(string(r.Body), `"permission":{"type":1}`) {
+			t.Fatalf("管理菜单按钮应限制为仅管理员可点: %s", string(r.Body))
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("管理菜单没有回复")
 	}
@@ -133,7 +136,7 @@ func (h *harness) drain() {
 	}
 }
 
-// 普通群员：能看插件列表/服务列表/我的ID，但点"本群响应"要被挡回去。
+// 普通群员：管理菜单上的所有按钮（包括只读按钮）都不可用，回调也必须被挡住。
 func TestMenuPublicButtons(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
@@ -141,101 +144,49 @@ func TestMenuPublicButtons(t *testing.T) {
 	h.sayC2C("U_MEMBER", "/我的ID")
 	h.drain()
 
-	body := h.clickMenu(t, "G_MNU", "U_MEMBER", "list")
-	text := bodyText(body)
-	if !strings.Contains(text, "插件") {
-		t.Fatalf("普通群员点插件列表失败: %q", text)
-	}
-
-	body = h.clickMenu(t, "G_MNU", "U_MEMBER", "services")
-	if text := bodyText(body); text == "" {
-		t.Fatalf("普通群员点服务列表没有回复")
-	}
-
-	body = h.clickMenu(t, "G_MNU", "U_MEMBER", "on")
-	if text := bodyText(body); !strings.Contains(text, "仅本群管理员可用") {
-		t.Fatalf("普通群员不该能改响应状态: %q", text)
+	for _, action := range []string{"list", "services", "myid", "on", "testmode"} {
+		body := h.clickMenu(t, "G_MNU", "U_MEMBER", action)
+		text := bodyText(body)
+		if !strings.Contains(text, "仅本群管理员可用") {
+			t.Fatalf("普通群员不该能触发管理菜单按钮 %s: %q", action, text)
+		}
 	}
 }
 
-// 普通群员的 /管理菜单 只给只读按钮。
+// 普通群员发 /管理菜单 不应触发按钮菜单（菜单指令仅管理人员可用）。
 func TestMenuPublicKeyboard(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
-	h.n++
-	ev := fmt.Sprintf(`{"id":"EVT_MENU2","op":0,"s":1,"t":"GROUP_MESSAGE_CREATE","d":{`+
-		`"id":"MSG_MENU2","group_openid":%q,"timestamp":"2026-12-06T09:00:00+08:00",`+
-		`"content":"/管理菜单","message_type":0,`+
-		`"author":{"id":%q,"member_openid":%q,"username":"群员","member_role":"member"}}}`, h.gid("G_MENU2"), h.uid("U_M2"), h.uid("U_M2"))
-	if err := h.bot.Feed([]byte(ev)); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case r := <-h.fp.Sent:
-		raw := string(r.Body)
-		if !strings.Contains(raw, "插件列表") {
-			t.Fatalf("普通群员的菜单里没有插件列表: %s", raw)
-		}
-		if strings.Contains(raw, "本群响应") {
-			t.Fatalf("普通群员的菜单里不该出现管理按钮: %s", raw)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("普通群员发 /管理菜单 没有回复")
+	if body := h.sayBody("G_MENU2", "U_M2", "member", "/管理菜单"); body != nil {
+		t.Fatalf("普通群员不应触发 /管理菜单: %v", body)
 	}
 }
 
-// 面向普通群员的独立入口：/插件菜单 只给只读按钮；/管理菜单 也回落到它。
+// /插件菜单、/功能菜单 也仅管理员可用；管理员仍拿到完整管理菜单。
 func TestPublicMenuCommand(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
 
 	for _, cmd := range []string{"/插件菜单", "/功能菜单"} {
-		h.n++
-		ev := fmt.Sprintf(`{"id":"EVT_PM%d","op":0,"s":1,"t":"GROUP_MESSAGE_CREATE","d":{`+
-			`"id":"MSG_PM%d","group_openid":%q,"timestamp":"2026-12-06T14:00:00+08:00",`+
-			`"content":%q,"message_type":0,`+
-			`"author":{"id":%q,"member_openid":%q,"username":"群员","member_role":"member"}}}`, h.n, h.n, h.gid("G_PM"), cmd, h.uid("U_PM"), h.uid("U_PM"))
-		if err := h.bot.Feed([]byte(ev)); err != nil {
-			t.Fatal(err)
+		if body := h.sayBody("G_PM", "U_PM", "member", cmd); body != nil {
+			t.Fatalf("普通群员不应触发 %s: %v", cmd, body)
 		}
-		select {
-		case r := <-h.fp.Sent:
-			raw := string(r.Body)
-			if !strings.Contains(raw, "插件列表") || !strings.Contains(raw, "keyboard") {
-				t.Fatalf("%s 没有给出只读按钮菜单: %s", cmd, raw)
-			}
-			if strings.Contains(raw, "本群响应") || strings.Contains(raw, "事件诊断") {
-				t.Fatalf("%s 泄漏了管理按钮: %s", cmd, raw)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatalf("%s 没有回复", cmd)
+		body := h.sayBody("G_PM_ADM", "U_PM_ADM", "admin", cmd)
+		raw, _ := json.Marshal(body)
+		if !strings.Contains(string(raw), "插件列表") || !strings.Contains(string(raw), "keyboard") {
+			t.Fatalf("管理员 %s 没有给出管理菜单: %s", cmd, raw)
+		}
+		if !strings.Contains(string(raw), "本群响应") {
+			t.Fatalf("管理员 %s 的菜单缺少管理按钮: %s", cmd, raw)
 		}
 	}
 }
 
-// 普通群员发 /管理菜单 也要拿到只读菜单（不能"没反应"）。
+// 普通群员发 /管理菜单 不再回落只读菜单，也不能触发任何按钮。
 func TestMemberManageMenuFallsBackToPublic(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
-
-	h.n++
-	ev := fmt.Sprintf(`{"id":"EVT_MM","op":0,"s":1,"t":"GROUP_MESSAGE_CREATE","d":{`+
-		`"id":"MSG_MM","group_openid":%q,"timestamp":"2026-12-06T14:01:00+08:00",`+
-		`"content":"/管理菜单","message_type":0,`+
-		`"author":{"id":%q,"member_openid":%q,"username":"群员","member_role":"member"}}}`, h.gid("G_MM"), h.uid("U_MM"), h.uid("U_MM"))
-	if err := h.bot.Feed([]byte(ev)); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case r := <-h.fp.Sent:
-		raw := string(r.Body)
-		if !strings.Contains(raw, "插件列表") {
-			t.Fatalf("普通群员的 /管理菜单 没有回只读菜单: %s", raw)
-		}
-		if strings.Contains(raw, "本群响应") {
-			t.Fatalf("普通群员的 /管理菜单 泄漏了管理按钮: %s", raw)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("普通群员发 /管理菜单 没有回复")
+	if body := h.sayBody("G_MM", "U_MM", "member", "/管理菜单"); body != nil {
+		t.Fatalf("普通群员不应触发 /管理菜单: %v", body)
 	}
 }

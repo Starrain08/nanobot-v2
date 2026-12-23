@@ -24,7 +24,7 @@ func init() {
 	testmenu.Register("echo <文本>", "原样回显文本", false)
 	testmenu.Register("whoami", "显示 self/user/group 会话信息", false)
 
-	engine.OnFullMatchGroup([]string{"测试模式", "测试菜单"}).SetBlock(true).
+	engine.OnFullMatchGroup([]string{"测试模式", "测试菜单"}, commandAdmin).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
 			if ctx.Event.GroupID == 0 {
 				renderText(ctx)
@@ -68,12 +68,17 @@ func init() {
 			return // 不是测试模式的按钮
 		}
 		cmd := strings.TrimPrefix(hit.Data, testmenu.Prefix)
-		item, ok := testmenu.Find(cmd)
-		if !ok {
+		if _, ok := testmenu.Find(cmd); !ok {
 			reply(ctx, hit.EventID, "未知的测试指令")
 			return
 		}
-		if item.Admin && !interactionAdmin(ctx, hit.GID, hit.UID) {
+		uid := ctx.Event.UserID
+		if uid == 0 {
+			uid = hit.UID
+		}
+		// 测试模式整个菜单仅管理员/超管可用，其按钮回调也统一校验，避免普通成员
+		// 通过旧消息上的按钮或伪造回调触发测试指令。
+		if !interactionAdmin(ctx, hit.GID, uid) {
 			reply(ctx, hit.EventID, "这个测试仅本群管理员可用。")
 			return
 		}
@@ -81,11 +86,7 @@ func init() {
 			reply(ctx, hit.EventID, "echo 需要参数，请直接发送：echo 文本")
 			return
 		}
-		role := "member"
-		if interactionAdmin(ctx, hit.GID, hit.UID) {
-			role = "admin"
-		}
-		if err := bot.InjectGroupCommand(hit.GID, hit.UID, cmd, role); err != nil {
+		if err := bot.InjectGroupCommand(hit.GID, uid, cmd, "admin"); err != nil {
 			reply(ctx, hit.EventID, "执行失败："+err.Error())
 			return
 		}
@@ -137,5 +138,20 @@ func interactionAdmin(ctx *zero.Ctx, gid, uid int64) bool {
 		}
 	}
 	role := ctx.GetGroupMemberInfo(gid, uid, false).Get("role").Str
+	return role == "owner" || role == "admin"
+}
+
+// commandAdmin 判断文字指令触发者是否超管或群主/群管理员（私聊仅超管）。
+func commandAdmin(ctx *zero.Ctx) bool {
+	if zero.SuperUserPermission(ctx) {
+		return true
+	}
+	if ctx.Event.GroupID == 0 {
+		return false
+	}
+	role := ctx.Event.Sender.Role
+	if role == "" {
+		role = ctx.GetGroupMemberInfo(ctx.Event.GroupID, ctx.Event.UserID, false).Get("role").Str
+	}
 	return role == "owner" || role == "admin"
 }

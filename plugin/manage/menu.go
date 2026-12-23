@@ -23,21 +23,19 @@ const menuPrefix = "manage:"
 
 // menuKeyboard 返回管理菜单的内联键盘。
 //
-// admin=false 时只给只读按钮（插件列表/服务列表/我的ID）：
-// 普通群员能看"有哪些插件"，但不能开关插件、改响应状态。
-func menuKeyboard(admin bool) nb.Keyboard {
+// 所有按钮都标成「仅管理者」（Permission.Type=1），普通群员在客户端就点不了；
+// 按钮回调侧仍会再查一次点击者权限，双保险。
+func menuKeyboard() nb.Keyboard {
 	row := func(btns ...nb.Button) nb.Row { return nb.Row{Buttons: btns} }
-	btn := func(label, action string) nb.Button { return nb.CallbackButton(label, menuPrefix+action) }
-	if !admin {
-		return nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
-			row(btn("插件列表", "list"), btn("服务列表", "services")),
-			row(btn("我的ID", "myid")),
-		}}}
+	btn := func(label, action string) nb.Button {
+		b := nb.CallbackButton(label, menuPrefix+action)
+		b.Action.Permission = &nb.Permission{Type: 1}
+		return b
 	}
 	return nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
 		row(btn("插件列表", "list"), btn("服务列表", "services")),
 		row(btn("我的ID", "myid"), btn("本群响应", "on"), btn("本群沉默", "off")),
-		row(nb.CallbackButton("测试模式", menuPrefix+"testmode")),
+		row(btn("测试模式", "testmode")),
 	}}}
 }
 
@@ -47,14 +45,6 @@ func menuMarkdown() string {
 		"点击下方按钮执行；需要带参数的操作请用文字指令：\n" +
 		"`/启用 插件名` · `/禁用 插件名` · `/还原 插件名` · `/用法 插件名`\n\n" +
 		"> 按钮仅本群管理员可用"
-}
-
-// menuMarkdownPublic 是普通群员看到的菜单正文。
-func menuMarkdownPublic() string {
-	return "## 插件一览\n\n" +
-		"点击下方按钮查看本群已启用的插件与服务清单。\n" +
-		"（也可以直接用 /插件列表、/服务列表、/我的ID）\n\n" +
-		"> 启用/禁用、响应开关等操作仅本群管理员可用"
 }
 
 // messageAdmin 判断当前消息的发送者能否管理插件（超管或群管理员）。
@@ -67,14 +57,6 @@ func messageAdmin(ctx *zero.Ctx) bool {
 	}
 	role := ctx.GetGroupMemberInfo(ctx.Event.GroupID, ctx.Event.UserID, false).Get("role").Str
 	return role == "owner" || role == "admin"
-}
-
-// publicActions 是普通群员也能点的按钮。
-var publicActions = map[string]bool{
-	"list":     true,
-	"services": true,
-	"myid":     true,
-	"testmode": true,
 }
 
 // registerMenuInteraction 处理管理菜单的按钮回调。
@@ -94,20 +76,29 @@ func registerMenuInteraction() {
 		}
 		action := strings.TrimPrefix(hit.Data, menuPrefix)
 
-		if action == "testmode" {
-			// 注入「测试模式」指令：菜单由 testmode 自己以 event_id 被动回复发出。
-			if bot2, ok := nb.BotOf(ctx.Event.SelfID); ok {
-				_ = bot2.InjectGroupCommand(hit.GID, hit.UID, "测试模式", "member")
-			}
-			return
+		// 点击者以当前事件为准（快照里的 hit 可能已被同群下一次点击覆盖）。
+		uid := ctx.Event.UserID
+		if uid == 0 {
+			uid = hit.UID
 		}
-
-		if !publicActions[action] && !interactionAdmin(ctx, gid, hit.UID) {
+		// 管理菜单的所有按钮都只允许本群管理员/群主/超管点击，包括只读按钮与
+		// 「测试模式」入口。普通群员仍可用 /插件列表、/服务列表、/我的ID 文本指令。
+		if !interactionAdmin(ctx, gid, uid) {
 			replyEvent(ctx, hit.EventID, "这个按钮仅本群管理员可用；查插件可以用 /插件列表、/服务列表。")
 			return
 		}
 
-		text, err := menuAction(ctx, bot, gid, hit.UID, action)
+		if action == "testmode" {
+			// 注入「测试模式」指令：以管理角色注入，让后续 handler 仍按权限校验。
+			if bot2, ok := nb.BotOf(ctx.Event.SelfID); ok {
+				_ = bot2.InjectGroupCommand(hit.GID, uid, "测试模式", "admin")
+			} else {
+				replyEvent(ctx, hit.EventID, "拿不到机器人实例")
+			}
+			return
+		}
+
+		text, err := menuAction(ctx, bot, gid, uid, action)
 		if err != nil {
 			text = "执行失败：" + err.Error()
 		}

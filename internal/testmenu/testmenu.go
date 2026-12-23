@@ -54,7 +54,11 @@ func Keyboard() nb.Keyboard {
 	kb := nb.Keyboard{Content: &nb.KeyboardContent{}}
 	row := nb.Row{}
 	for _, it := range items {
-		row.Buttons = append(row.Buttons, nb.CallbackButton(it.Command, fmt.Sprintf("%s%s", Prefix, it.Command)))
+		data := fmt.Sprintf("%s%s", Prefix, it.Command)
+		btn := nb.CallbackButton(it.Command, data)
+		// 测试模式菜单仅管理员可用，按钮也标「仅管理者」限制客户端点击。
+		btn.Action.Permission = &nb.Permission{Type: 1}
+		row.Buttons = append(row.Buttons, btn)
 		if len(row.Buttons) == 3 {
 			kb.Content.Rows = append(kb.Content.Rows, row)
 			row = nb.Row{}

@@ -17,8 +17,16 @@ func TestTestModeButtonRunsCommand(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
 
-	if b := h.sayBody("G_TM", "U_TM", "admin", "测试模式"); b == nil || b["keyboard"] == nil {
+	if b := h.sayBody("G_TM", "U_TM", "member", "测试模式"); b != nil {
+		t.Fatalf("普通成员不应触发测试模式: %v", b)
+	}
+	b := h.sayBody("G_TM", "U_TM", "admin", "测试模式")
+	if b == nil || b["keyboard"] == nil {
 		t.Fatalf("测试模式没有返回按钮菜单: %v", b)
+	}
+	rawKB, _ := json.Marshal(b["keyboard"])
+	if !strings.Contains(string(rawKB), `"type":1`) {
+		t.Fatalf("测试模式按钮应限制为仅管理员可点: %s", rawKB)
 	}
 
 	h.n++
