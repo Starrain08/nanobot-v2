@@ -5,6 +5,8 @@ package testmenu
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
@@ -46,18 +48,45 @@ func All() []Item {
 // Prefix 是回调按钮 data 的前缀。
 const Prefix = "test:"
 
+// ButtonData 生成带触发者 UID 的测试模式按钮 data：test:<command>:<ownerUID>。
+func ButtonData(command string, ownerUID int64) string {
+	return fmt.Sprintf("%s%s:%d", Prefix, command, ownerUID)
+}
+
+// ParseButtonData 解析 test:<command>:<ownerUID>。
+func ParseButtonData(data string) (command string, ownerUID int64, ok bool) {
+	if !strings.HasPrefix(data, Prefix) {
+		return "", 0, false
+	}
+	rest := strings.TrimPrefix(data, Prefix)
+	i := strings.LastIndex(rest, ":")
+	if i <= 0 || i+1 >= len(rest) {
+		return "", 0, false
+	}
+	owner, err := strconv.ParseInt(rest[i+1:], 10, 64)
+	if err != nil || owner == 0 {
+		return "", 0, false
+	}
+	return rest[:i], owner, true
+}
+
 // Keyboard 生成「测试模式」的回调按钮键盘（每行 3 个）。
-func Keyboard() nb.Keyboard {
+//
+// 按钮 Permission 指定为触发菜单指令的用户本人（Type=0），按钮 data 里也带
+// 上触发者的内部 UID，回调侧会再次校验，防止其他人点击或重放旧按钮。
+func Keyboard(ownerUID int64, ownerOID string) nb.Keyboard {
 	mu.Lock()
 	items := append([]Item(nil), items...)
 	mu.Unlock()
 	kb := nb.Keyboard{Content: &nb.KeyboardContent{}}
 	row := nb.Row{}
 	for _, it := range items {
-		data := fmt.Sprintf("%s%s", Prefix, it.Command)
-		btn := nb.CallbackButton(it.Command, data)
-		// 测试模式菜单仅管理员可用，按钮也标「仅管理者」限制客户端点击。
-		btn.Action.Permission = &nb.Permission{Type: 1}
+		btn := nb.CallbackButton(it.Command, ButtonData(it.Command, ownerUID))
+		if ownerOID != "" {
+			btn.Action.Permission = &nb.Permission{Type: 0, SpecifyUserIDs: []string{ownerOID}}
+		} else {
+			btn.Action.Permission = &nb.Permission{Type: 1}
+		}
 		row.Buttons = append(row.Buttons, btn)
 		if len(row.Buttons) == 3 {
 			kb.Content.Rows = append(kb.Content.Rows, row)

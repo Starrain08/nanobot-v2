@@ -24,11 +24,13 @@ func TestTestModeButtonRunsCommand(t *testing.T) {
 	if b == nil || b["keyboard"] == nil {
 		t.Fatalf("测试模式没有返回按钮菜单: %v", b)
 	}
-	rawKB, _ := json.Marshal(b["keyboard"])
-	if !strings.Contains(string(rawKB), `"type":1`) {
-		t.Fatalf("测试模式按钮应限制为仅管理员可点: %s", rawKB)
+	rawBody, _ := json.Marshal(b)
+	if !strings.Contains(string(rawBody), `"specify_user_ids"`) || !strings.Contains(string(rawBody), `"type":0`) {
+		t.Fatalf("测试模式按钮应限制为指令触发者本人可点: %s", rawBody)
 	}
 
+	ownerUID := h.bot.IDs().IID("member", h.uid("U_TM"))
+	data := fmt.Sprintf("test:ping:%d", ownerUID)
 	h.n++
 	raw, err := json.Marshal(map[string]interface{}{
 		"id": fmt.Sprintf("EVT_TMB%d", h.n), "op": 0, "s": h.n, "t": "INTERACTION_CREATE",
@@ -43,7 +45,7 @@ func TestTestModeButtonRunsCommand(t *testing.T) {
 			"data": map[string]interface{}{
 				"type": 11,
 				"resolved": map[string]interface{}{
-					"button_data": "test:ping", "button_id": "test:ping",
+					"button_data": data, "button_id": data,
 				},
 			},
 		},

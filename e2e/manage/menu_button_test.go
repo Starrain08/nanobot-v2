@@ -11,9 +11,17 @@ import (
 	"time"
 )
 
-// clickMenu 模拟一次按钮回调（button_data = manage:<action>），返回平台收到的原始 body。
+// clickMenu 模拟「菜单触发者本人」点击按钮（button_data = manage:<action>:<ownerUID>）。
 func (h *harness) clickMenu(t *testing.T, group, member, action string) map[string]interface{} {
 	t.Helper()
+	return h.clickMenuAs(t, group, member, member, action)
+}
+
+// clickMenuAs 模拟 owner 触发的菜单被 clicker 点击。
+func (h *harness) clickMenuAs(t *testing.T, group, owner, clicker, action string) map[string]interface{} {
+	t.Helper()
+	ownerUID := h.bot.IDs().IID("member", h.uid(owner))
+	data := fmt.Sprintf("manage:%s:%d", action, ownerUID)
 	h.n++
 	raw, err := json.Marshal(map[string]interface{}{
 		"id": fmt.Sprintf("EVT_MNU%d", h.n), "op": 0, "s": h.n, "t": "INTERACTION_CREATE",
@@ -23,12 +31,12 @@ func (h *harness) clickMenu(t *testing.T, group, member, action string) map[stri
 			"scene":               "group",
 			"chat_type":           1,
 			"group_openid":        h.gid(group),
-			"group_member_openid": h.uid(member),
+			"group_member_openid": h.uid(clicker),
 			"timestamp":           "2026-12-04T23:50:00+08:00",
 			"data": map[string]interface{}{
 				"type": 11,
 				"resolved": map[string]interface{}{
-					"button_data": "manage:" + action, "button_id": "manage:" + action,
+					"button_data": data, "button_id": data,
 				},
 			},
 		},
@@ -92,8 +100,8 @@ func TestMenuIsButtons(t *testing.T) {
 		if md == nil || !strings.Contains(fmt.Sprint(md["content"]), "插件管理") {
 			t.Fatalf("markdown 正文不对: %s", string(r.Body))
 		}
-		if !strings.Contains(string(r.Body), `"permission":{"type":1}`) {
-			t.Fatalf("管理菜单按钮应限制为仅管理员可点: %s", string(r.Body))
+		if !strings.Contains(string(r.Body), `"type":0`) || !strings.Contains(string(r.Body), `"specify_user_ids"`) {
+			t.Fatalf("管理菜单按钮应限制为指令触发者本人可点: %s", string(r.Body))
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("管理菜单没有回复")
@@ -136,7 +144,7 @@ func (h *harness) drain() {
 	}
 }
 
-// 普通群员：管理菜单上的所有按钮（包括只读按钮）都不可用，回调也必须被挡住。
+// 普通群员：功能/插件菜单上的只读按钮可点；管理类按钮（本群响应/测试模式）不可点。
 func TestMenuPublicButtons(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
@@ -144,12 +152,33 @@ func TestMenuPublicButtons(t *testing.T) {
 	h.sayC2C("U_MEMBER", "/我的ID")
 	h.drain()
 
-	for _, action := range []string{"list", "services", "myid", "on", "testmode"} {
+	body := h.clickMenu(t, "G_MNU", "U_MEMBER", "list")
+	if text := bodyText(body); !strings.Contains(text, "插件") {
+		t.Fatalf("普通群员应能点只读按钮 插件列表: %q", text)
+	}
+	body = h.clickMenu(t, "G_MNU", "U_MEMBER", "services")
+	if bodyText(body) == "" {
+		t.Fatal("普通群员应能点只读按钮 服务列表")
+	}
+	body = h.clickMenu(t, "G_MNU", "U_MEMBER", "myid")
+	if text := bodyText(body); !strings.Contains(text, "openid") && !strings.Contains(text, "数字") {
+		t.Fatalf("普通群员应能点只读按钮 我的ID: %q", text)
+	}
+	for _, action := range []string{"on", "off", "testmode"} {
 		body := h.clickMenu(t, "G_MNU", "U_MEMBER", action)
 		text := bodyText(body)
 		if !strings.Contains(text, "仅本群管理员可用") {
-			t.Fatalf("普通群员不该能触发管理菜单按钮 %s: %q", action, text)
+			t.Fatalf("普通群员不该能触发管理按钮 %s: %q", action, text)
 		}
+	}
+	// 普通成员 A 触发功能菜单生成的按钮，普通成员 B（甚至管理员）也不能代点。
+	body = h.clickMenuAs(t, "G_MNU", "U_MEMBER", "U_OTHER", "list")
+	if text := bodyText(body); !strings.Contains(text, "仅菜单指令触发者本人可点击") {
+		t.Fatalf("非触发者 B 不应能点 A 菜单的按钮: %q", text)
+	}
+	body = h.clickMenuAs(t, "G_MNU", "U_MEMBER", "U_ADM", "list")
+	if text := bodyText(body); !strings.Contains(text, "仅菜单指令触发者本人可点击") {
+		t.Fatalf("管理员也不应能代点普通成员菜单的按钮: %q", text)
 	}
 }
 
@@ -162,22 +191,22 @@ func TestMenuPublicKeyboard(t *testing.T) {
 	}
 }
 
-// /插件菜单、/功能菜单 也仅管理员可用；管理员仍拿到完整管理菜单。
+// /插件菜单、/功能菜单 所有群员可用，但只返回只读按钮；不暴露管理按钮。
 func TestPublicMenuCommand(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
 
 	for _, cmd := range []string{"/插件菜单", "/功能菜单"} {
-		if body := h.sayBody("G_PM", "U_PM", "member", cmd); body != nil {
-			t.Fatalf("普通群员不应触发 %s: %v", cmd, body)
-		}
-		body := h.sayBody("G_PM_ADM", "U_PM_ADM", "admin", cmd)
+		body := h.sayBody("G_PM", "U_PM", "member", cmd)
 		raw, _ := json.Marshal(body)
 		if !strings.Contains(string(raw), "插件列表") || !strings.Contains(string(raw), "keyboard") {
-			t.Fatalf("管理员 %s 没有给出管理菜单: %s", cmd, raw)
+			t.Fatalf("普通群员 %s 没有给出只读按钮菜单: %s", cmd, raw)
 		}
-		if !strings.Contains(string(raw), "本群响应") {
-			t.Fatalf("管理员 %s 的菜单缺少管理按钮: %s", cmd, raw)
+		if strings.Contains(string(raw), "本群响应") || strings.Contains(string(raw), "测试模式") {
+			t.Fatalf("普通群员 %s 的只读菜单泄漏了管理按钮: %s", cmd, raw)
+		}
+		if !strings.Contains(string(raw), `"type":0`) || !strings.Contains(string(raw), `"specify_user_ids"`) {
+			t.Fatalf("普通群员的只读菜单按钮应限制为触发者本人可点: %s", raw)
 		}
 	}
 }

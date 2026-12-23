@@ -27,6 +27,10 @@ func init() {
 
 	engine.OnFullMatch("按钮测试", zero.OnlyGroup, zero.AdminPermission).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
+			ownerOID := ""
+			if bot, ok := nb.BotOf(ctx.Event.SelfID); ok {
+				ownerOID, _ = bot.IDs().OID(ctx.Event.UserID)
+			}
 			kb := nb.Keyboard{
 				Content: &nb.KeyboardContent{
 					Rows: []nb.Row{
@@ -63,6 +67,19 @@ func init() {
 				},
 			}
 
+			// 按钮只允许触发「按钮测试」指令的人本人点击。
+			for r := range kb.Content.Rows {
+				for i := range kb.Content.Rows[r].Buttons {
+					btn := &kb.Content.Rows[r].Buttons[i]
+					if btn.Action != nil {
+						if ownerOID != "" {
+							btn.Action.Permission = &nb.Permission{Type: 0, SpecifyUserIDs: []string{ownerOID}}
+						} else {
+							btn.Action.Permission = &nb.Permission{Type: 1}
+						}
+					}
+				}
+			}
 			ctx.SendChain(
 				nb.MarkdownSegment("## 按钮能力测试\n"+
 					"能看到下面这排按钮 → 自定义按钮**已开放**。\n"+

@@ -31,7 +31,7 @@ func init() {
 				return
 			}
 			ctx.SendChain(nb.MarkdownText(testmenu.MenuMarkdown()),
-				nb.KeyboardSegment(testmenu.Keyboard()))
+				nb.KeyboardSegment(testmenu.Keyboard(ctx.Event.UserID, callerOpenID(ctx))))
 		})
 
 	engine.OnFullMatch("ping", zero.OnlyToMe).SetBlock(true).
@@ -67,7 +67,11 @@ func init() {
 		if !ok || !strings.HasPrefix(hit.Data, testmenu.Prefix) {
 			return // 不是测试模式的按钮
 		}
-		cmd := strings.TrimPrefix(hit.Data, testmenu.Prefix)
+		cmd, ownerUID, ownerOK := testmenu.ParseButtonData(hit.Data)
+		if !ownerOK {
+			reply(ctx, hit.EventID, "这个按钮已失效，请重新发送测试模式指令。")
+			return
+		}
 		if _, ok := testmenu.Find(cmd); !ok {
 			reply(ctx, hit.EventID, "未知的测试指令")
 			return
@@ -75,6 +79,11 @@ func init() {
 		uid := ctx.Event.UserID
 		if uid == 0 {
 			uid = hit.UID
+		}
+		// 只允许触发「测试模式」指令的人本人点击按钮；其他管理员也不能代点。
+		if uid != ownerUID {
+			reply(ctx, hit.EventID, "这个按钮仅测试模式指令触发者本人可点击。")
+			return
 		}
 		// 测试模式整个菜单仅管理员/超管可用，其按钮回调也统一校验，避免普通成员
 		// 通过旧消息上的按钮或伪造回调触发测试指令。
@@ -154,4 +163,17 @@ func commandAdmin(ctx *zero.Ctx) bool {
 		role = ctx.GetGroupMemberInfo(ctx.Event.GroupID, ctx.Event.UserID, false).Get("role").Str
 	}
 	return role == "owner" || role == "admin"
+}
+
+// callerOpenID 返回当前消息发送者的 openid（按钮 Permission 指定用户要用）。
+func callerOpenID(ctx *zero.Ctx) string {
+	if ctx == nil || ctx.Event == nil {
+		return ""
+	}
+	if b, ok := nb.BotOf(ctx.Event.SelfID); ok {
+		if oid, ok := b.IDs().OID(ctx.Event.UserID); ok {
+			return oid
+		}
+	}
+	return ""
 }

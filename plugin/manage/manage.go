@@ -89,19 +89,20 @@ var manageCommands = []string{
 // adminOnlyCommands 是 manage 里仅管理员可用的命令，用于缺少 / 的提示时
 // 不让普通群员也能触发响应。
 var adminOnlyCommands = map[string]bool{
-	"管理菜单": true, "manage": true, "插件菜单": true, "功能菜单": true, "plugin_menu": true,
+	"管理菜单": true, "manage": true,
 	"插件状态": true, "plugin_state": true,
 	"响应": true, "response": true, "沉默": true, "silence": true,
 	"全局响应": true, "allresponse": true, "全局沉默": true, "allsilence": true,
 }
 
 func init() {
-	// 返回按钮菜单的指令只允许群管理员/群主/超管触发；普通群员仍可用
-	// /插件列表、/服务列表、/我的ID、/用法 等纯文本只读指令。
+	// /管理菜单 仅群管理员/群主/超管可用。
 	engine.On("message", commandExact("管理菜单", "manage"), messageAdmin, addressed, slash).
 		SetBlock(true).SecondPriority().Handle(help)
-	engine.On("message", commandExact("插件菜单", "功能菜单", "plugin_menu"), messageAdmin, addressed, slash).
-		SetBlock(true).SecondPriority().Handle(help)
+	// /插件菜单、/功能菜单 仍面向所有群员开放：只返回只读按钮（插件列表 /
+	// 服务列表 / 我的ID），不会暴露任何管理按钮。
+	engine.On("message", commandExact("插件菜单", "功能菜单", "plugin_menu"), addressed, slash).
+		SetBlock(true).SecondPriority().Handle(helpPublic)
 
 	// 只读信息：普通群员也能查（服务列表本来就是公开的）
 	engine.On("message", commandExact("插件列表", "plugin_list"), addressed, slash).
@@ -178,11 +179,28 @@ func collect() []*ctrl.Control[*zero.Ctx] {
 	return items
 }
 
+// helpPublic 是 /功能菜单、/插件菜单：所有群员可用，只给只读按钮。
+func helpPublic(ctx *zero.Ctx) {
+	if ctx.Event.GroupID == 0 {
+		ctx.SendChain(message.Text(strings.Join([]string{
+			"插件一览",
+			"",
+			"  /插件列表    本群插件与启停状态",
+			"  /服务列表    全部已注册服务",
+			"  /我的ID      查看自己的 openid",
+			"",
+			"（启用/禁用、响应开关等操作仅管理员可用）",
+		}, "\n")))
+		return
+	}
+	ctx.SendChain(nb.MarkdownText(menuMarkdownPublic()), nb.KeyboardSegment(menuKeyboard(false, ctx.Event.UserID, callerOpenID(ctx))))
+}
+
 func help(ctx *zero.Ctx) {
 	// 群里用 markdown + 内联键盘：按钮点一下就能看各项状态。
 	// 私聊没有键盘（平台限制），退回纯文本。
 	if ctx.Event.GroupID != 0 {
-		ctx.SendChain(nb.MarkdownText(menuMarkdown()), nb.KeyboardSegment(menuKeyboard()))
+		ctx.SendChain(nb.MarkdownText(menuMarkdown()), nb.KeyboardSegment(menuKeyboard(true, ctx.Event.UserID, callerOpenID(ctx))))
 		return
 	}
 	ctx.SendChain(message.Text(strings.Join([]string{
