@@ -258,6 +258,11 @@ func (b *Bot) SuperUserIDs() []int64 {
 	return out
 }
 
+// SuperOpenIDs 返回配置里的超管 openid 列表（反馈插件通知管理员用）。
+func (b *Bot) SuperOpenIDs() []string {
+	return append([]string(nil), b.cfg.SuperOpenIDs...)
+}
+
 // PersonInfo is what the base learned about a user from inbound events.
 //
 // The official API needs a whitelist for get_group_member_info (40012010) and
@@ -739,6 +744,9 @@ func SelfIDOf(appID string) int64 {
 	}
 	return v
 }
+
+// AppID 返回该机器人实例对应的平台 AppID（反馈插件按 app_id 区分多机器人数据）。
+func (b *Bot) AppID() string { return b.cfg.AppID }
 
 // SelfID returns the synthetic numeric bot id.
 func (b *Bot) SelfID() int64 { return b.selfID }

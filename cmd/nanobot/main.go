@@ -59,6 +59,7 @@ import (
 	_ "github.com/FloatTech/NanoBot/v2/plugin/chrev"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/cpstory"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/dish"
+	_ "github.com/FloatTech/NanoBot/v2/plugin/feedback"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/fortune"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/funny"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/gif"

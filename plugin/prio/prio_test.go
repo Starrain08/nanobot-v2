@@ -36,7 +36,7 @@ func TestPrioritiesFollowImportOrder(t *testing.T) {
 		t.Fatalf("choose(%d) should come after breakrepeat(%d)", p["choose"], p["breakrepeat"])
 	}
 	// 中优先级区按 main.go 顺序递增
-	order := []string{"aifalse", "buckshot", "chat", "cpstory", "dish", "fortune", "funny", "gif", "httpcat", "joinverify", "mcfish", "qqwife", "robbery", "roulette", "runcode", "score", "shindan", "tarot", "vuln", "wallet", "wife", "xiaotu", "base16384", "cybercat"}
+	order := []string{"aifalse", "buckshot", "chat", "cpstory", "dish", "feedback", "fortune", "funny", "gif", "httpcat", "joinverify", "mcfish", "qqwife", "robbery", "roulette", "runcode", "score", "shindan", "tarot", "vuln", "wallet", "wife", "xiaotu", "base16384", "cybercat"}
 	for i := 1; i < len(order); i++ {
 		if p[order[i]] <= p[order[i-1]] {
 			t.Fatalf("%s(%d) should come after %s(%d)", order[i], p[order[i]], order[i-1], p[order[i-1]])
@@ -48,8 +48,8 @@ func TestPrioritiesFollowImportOrder(t *testing.T) {
 			t.Fatalf("%s 是裸插件，不应出现在 control 优先级表（got %d）", bare, v)
 		}
 	}
-	if len(p) != 28 {
-		t.Fatalf("优先级表 %d 项，want 28: %v", len(p), p)
+	if len(p) != 29 {
+		t.Fatalf("优先级表 %d 项，want 29: %v", len(p), p)
 	}
 }
 

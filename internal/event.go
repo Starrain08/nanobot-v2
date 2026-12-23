@@ -670,15 +670,16 @@ func (b *Bot) onInteraction(p *Payload) {
 	}
 
 	b.emit(map[string]interface{}{
-		"post_type":   "notice",
-		"notice_type": "interaction",
-		"time":        nowMillis() / 1000,
-		"self_id":     b.selfID,
-		"group_id":    gid,
-		"user_id":     uid,
-		"event_id":    ev.ID,
-		"data":        ev.Data.Resolved.ButtonData,
-		"button_id":   ev.Data.Resolved.ButtonID,
+		"post_type":      "notice",
+		"notice_type":    "interaction",
+		"time":           nowMillis() / 1000,
+		"self_id":        b.selfID,
+		"group_id":       gid,
+		"user_id":        uid,
+		"event_id":       ev.ID,
+		"outer_event_id": p.ID,
+		"data":           ev.Data.Resolved.ButtonData,
+		"button_id":      ev.Data.Resolved.ButtonID,
 	}, p)
 }
 
