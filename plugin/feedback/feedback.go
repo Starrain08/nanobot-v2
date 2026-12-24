@@ -42,7 +42,8 @@ var (
 			"- 反馈处理 编号\n" +
 			"- 反馈修复 编号 [说明]\n" +
 			"- 反馈关闭 编号 原因\n" +
-			"- 反馈追问 编号 问题\n",
+			"- 反馈追问 编号 问题\n" +
+			"- 设置反馈收集群 [查看|关闭]（在目标群内发送不带参数即设为当前群）\n",
 		PrivateDataFolder: "feedback",
 	}).ApplySingle(ctxext.DefaultSingle)
 
@@ -60,6 +61,8 @@ var (
 	adminCloseRE  = regexp.MustCompile(`^反馈关闭\s+(\d+)\s+([\s\S]+)$`)
 	adminAskRE    = regexp.MustCompile(`^反馈追问\s+(\d+)\s+([\s\S]+)$`)
 	adminListRE   = regexp.MustCompile(`^反馈列表(?:\s+(\d+))?$`)
+	// 设置反馈工单收集群：不填参数=把当前群设为收集群；关闭=恢复私聊通知；查看=显示当前配置。
+	collectorCmdRE = regexp.MustCompile(`^设置反馈收集群(?:\s+(关闭|查看))?$`)
 )
 
 func init() {
@@ -89,6 +92,9 @@ func init() {
 
 func adminCommandRule(ctx *zero.Ctx) bool {
 	p := strings.TrimSpace(textutil.Plain(ctx))
+	if collectorCmdRE.MatchString(p) {
+		return true
+	}
 	if !strings.HasPrefix(p, "反馈") {
 		return false
 	}
@@ -395,6 +401,14 @@ func handleAdminCommand(ctx *zero.Ctx) {
 	adminOID := openIDOf(ctx, ctx.Event.UserID)
 	plain := strings.TrimSpace(textutil.Plain(ctx))
 
+	if m := collectorCmdRE.FindStringSubmatch(plain); m != nil {
+		action := ""
+		if len(m) > 1 {
+			action = m[1]
+		}
+		handleSetCollectGroup(ctx, bot, appID, action)
+		return
+	}
 	if m := adminListRE.FindStringSubmatch(plain); m != nil {
 		page := 1
 		if len(m) > 1 && m[1] != "" {
@@ -451,6 +465,49 @@ func handleAdminCommand(ctx *zero.Ctx) {
 			text = "执行失败：" + err.Error()
 		}
 		replyText(ctx, text)
+		return
+	}
+}
+
+// handleSetCollectGroup 处理「设置反馈收集群」指令。
+//
+// 在群内不带参数发送：把当前群设为所有新反馈工单的收集群；
+// 「关闭」：清除收集群，恢复私聊通知 super_openids；
+// 「查看」（或私聊不带参数）：查看当前配置。
+func handleSetCollectGroup(ctx *zero.Ctx, bot *nb.Bot, appID, action string) {
+	switch action {
+	case "关闭":
+		if err := setCollectGroupOpenID(appID, ""); err != nil {
+			replyText(ctx, "关闭反馈收集群失败："+err.Error())
+			return
+		}
+		replyText(ctx, "反馈工单收集群已关闭。\n新反馈将恢复私聊通知每位 super_openids。")
+		return
+	case "", "查看":
+		// 群内不带参数=设置当前群；私聊不带参数只能查看，避免把私聊误当群。
+		if action == "" && ctx.Event.GroupID != 0 {
+			groupOID := openIDOf(ctx, ctx.Event.GroupID)
+			if groupOID == "" {
+				replyText(ctx, "拿不到当前群 openid，设置失败。")
+				return
+			}
+			if err := setCollectGroupOpenID(appID, groupOID); err != nil {
+				replyText(ctx, "设置反馈收集群失败："+err.Error())
+				return
+			}
+			replyText(ctx, fmt.Sprintf("反馈工单收集群已设置为当前群。\n之后各群提交的新反馈会以工单卡片汇总发送到本群（不再私聊通知超管）。\n当前收集群：`%s`", groupOID))
+			return
+		}
+		cur, err := collectGroupOpenID(appID)
+		if err != nil {
+			replyText(ctx, "查询反馈收集群失败："+err.Error())
+			return
+		}
+		if cur == "" {
+			replyText(ctx, "当前未设置反馈工单收集群，新反馈会私聊通知每位 super_openids。\n在目标群内发送「设置反馈收集群」即可设为收集群。")
+			return
+		}
+		replyText(ctx, fmt.Sprintf("当前反馈工单收集群：`%s`\n新反馈会汇总发送到该群。\n更换：在目标群发送「设置反馈收集群」；关闭：发送「设置反馈收集群 关闭」。", cur))
 		return
 	}
 }

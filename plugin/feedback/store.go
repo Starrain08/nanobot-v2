@@ -42,6 +42,13 @@ type feedbackRow struct {
 	UpdatedAt     int64  `db:"updated_at"`
 }
 
+// feedbackSettingRow 保存每个机器人的反馈插件配置（目前是工单收集群）。
+type feedbackSettingRow struct {
+	AppID              string `db:"app_id"`
+	CollectGroupOpenID string `db:"collect_group_openid"`
+	UpdatedAt          int64  `db:"updated_at"`
+}
+
 type noticeRow struct {
 	ID          int64  `db:"id"`
 	FeedbackID  int64  `db:"feedback_id"`
@@ -91,6 +98,10 @@ func ensureStore() error {
 		return err
 	}
 	if err := storeDB.Create("notice", &noticeRow{}); err != nil {
+		_ = storeDB.Close()
+		return err
+	}
+	if err := storeDB.Create("setting", &feedbackSettingRow{}); err != nil {
 		_ = storeDB.Close()
 		return err
 	}
@@ -410,6 +421,48 @@ func markExpiredNotices() {
 	defer storeMu.Unlock()
 	_, _ = storeDB.Exec("UPDATE notice SET state = ?, last_error = ? WHERE state = ? AND created_at <= ?",
 		noticeExpired, "超过30天未送达", noticePending, time.Now().Add(-noticeMaxAge).Unix())
+}
+
+// setCollectGroupOpenID 设置/清除某机器人的反馈工单收集群（空字符串表示清除）。
+func setCollectGroupOpenID(appID, groupOID string) error {
+	if err := ensureStore(); err != nil {
+		return err
+	}
+	appID = strings.TrimSpace(appID)
+	groupOID = strings.TrimSpace(groupOID)
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	now := time.Now().Unix()
+	res, err := storeDB.Exec("UPDATE setting SET collect_group_openid = ?, updated_at = ? WHERE app_id = ?",
+		groupOID, now, appID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	_, err = storeDB.Exec("INSERT INTO setting (app_id, collect_group_openid, updated_at) VALUES (?, ?, ?)",
+		appID, groupOID, now)
+	return err
+}
+
+// collectGroupOpenID 返回某机器人的反馈工单收集群 openid；未设置返回空串。
+func collectGroupOpenID(appID string) (string, error) {
+	if err := ensureStore(); err != nil {
+		return "", err
+	}
+	appID = strings.TrimSpace(appID)
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	var row feedbackSettingRow
+	err := storeDB.Find("setting", &row, "WHERE app_id = ?", appID)
+	if errors.Is(err, sql.ErrNullResult) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(row.CollectGroupOpenID), nil
 }
 
 func sanitizeForMarkdown(s string) string {

@@ -61,9 +61,31 @@ func isBotRemovedFromGroup(err error) bool {
 	return embeddedErrCode(err) == 40034101
 }
 
-// notifyAdminsNewFeedback 私聊通知每位 super_openids；私聊失败不影响提交。
+// sendCollectorTicket 把新工单以带操作按钮的卡片发送到收集群。
+func sendCollectorTicket(bot *nb.Bot, groupOID string, fb *feedbackRow) error {
+	bot.Caps().SetProactive(nb.SceneGroup, groupOID, true)
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+	defer cancel()
+	_, err := bot.SendGroup(ctx, groupOID, message.Message{
+		nb.MarkdownSegment(feedbackCardMarkdown(fb)),
+		nb.KeyboardSegment(adminTicketKeyboard(fb.ID)),
+	})
+	return err
+}
+
+// notifyAdminsNewFeedback 通知新反馈：配置了收集群时发到该群（带管理按钮卡片）；
+// 未配置或收集群发送失败时，回退为私聊通知每位 super_openids；私聊失败不影响提交。
 func notifyAdminsNewFeedback(bot *nb.Bot, fb *feedbackRow) {
 	go func() {
+		if groupOID, err := collectGroupOpenID(bot.AppID()); err == nil && groupOID != "" {
+			if err := sendCollectorTicket(bot, groupOID, fb); err == nil {
+				return
+			} else {
+				logrus.Warnf("[feedback] 发送反馈 #%d 到收集群失败，回退私聊通知管理员: %v", fb.ID, err)
+			}
+		} else if err != nil {
+			logrus.Warnf("[feedback] 读取收集群配置失败，回退私聊通知管理员: %v", err)
+		}
 		text := adminNewFeedbackText(fb)
 		for _, oid := range bot.SuperOpenIDs() {
 			if strings.TrimSpace(oid) == "" {
@@ -80,6 +102,13 @@ func notifyAdminsNewFeedback(bot *nb.Bot, fb *feedbackRow) {
 func notifyAdminsFailure(bot *nb.Bot, fb *feedbackRow, reason string) {
 	go func() {
 		text := fmt.Sprintf("反馈 #%d 的通知发送失败：%s\n可发送「反馈详情 %d」查看工单。", fb.ID, reason, fb.ID)
+		if groupOID, err := collectGroupOpenID(bot.AppID()); err == nil && groupOID != "" {
+			if err := sendGroupMarkdownOnce(bot, groupOID, text); err == nil {
+				return
+			} else {
+				logrus.Warnf("[feedback] 发送通知失败告警到收集群失败，回退私聊管理员: %v", err)
+			}
+		}
 		for _, oid := range bot.SuperOpenIDs() {
 			if strings.TrimSpace(oid) == "" {
 				continue
