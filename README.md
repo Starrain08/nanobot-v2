@@ -98,7 +98,7 @@ go run ./cmd/nanobot -config bots.yaml          # 多机器人 / Webhook
 | Markdown 内嵌图片 | ✅ | `nb.MarkdownImage("说明", url, 800, 600)` / `Bot.MarkdownImageFromBytes(...)`；公网 URL 由平台转存，本地图片上传换 `qqbot-media://` 引用后内嵌，**文字与图片同一条消息**；**不支持 base64 / data URI** |
 | ARK 结构化卡片 | ✅（需申请） | `nb.ArkSegment`，msg_type=3，模板 23/24/37，需平台运营开通 |
 | Embed 卡片 | ✅（仅频道） | `nb.EmbedSegment`，频道顶层 `embed` 字段（频道接口没有 `msg_type`） |
-| 素材（`media-images`） | ✅ | 本地图 → `qqbot-media://` 引用 → Markdown 内链；按 MD5 缓存，10MB/100 张限制 |
+| 素材（`media-images`） | ✅ | 本地图 → `qqbot-media://` 引用 → Markdown 内链；按 MD5 缓存，10MB/100 张限制。`ResolveMediaImage` 会按真实字节自动纠正 `file_name` 扩展名（`nb.MaterialFileName`，PNG/JPEG/GIF/WebP），避免缓存/远程资源固定 `.png` 实为 JPEG 等导致上传被拒 |
 | 流式消息 | ✅ | `nb.StreamSend` 一次性发完整内容；`nb.NewStream` + `Append`/`Finish` 做增量 |
 | 撤回 | ✅ | 2 分钟内，按消息路由选择群/单聊端点 |
 | 群禁言 | ✅ | 映射到 `restrict_chat_setting`，需机器人是管理员 |

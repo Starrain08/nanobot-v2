@@ -374,7 +374,9 @@ func init() {
 				// 内嵌 qqbot-media:// 引用实现同一条消息，上传失败才退回原拆分发送。
 				if b, ok := nb.BotOf(ctx.Event.SelfID); ok {
 					uctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-					ref, uerr := b.ResolveMediaImage(uctx, "mcfish.png", pic)
+					// 素材接口要求 file_name 与真实图片格式一致：按字节修正扩展名，
+					// 避免缓存资源实际为 JPEG/GIF/WebP 却固定以 mcfish.png 上传被拒。
+					ref, uerr := b.ResolveMediaImage(uctx, nb.MaterialFileName("mcfish.png", pic), pic)
 					cancel()
 					if uerr == nil {
 						ctx.SendChain(nb.MarkdownSegment(mdBody + "\n\n" + nb.MarkdownImage(thingName, ref, 0, 0)))

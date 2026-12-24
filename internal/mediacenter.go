@@ -105,6 +105,9 @@ func (b *Bot) ResolveMediaImage(ctx context.Context, fileName string, data []byt
 	if len(data) > mediaImageLimit {
 		return "", fmt.Errorf("nb: image exceeds the 10MB material limit (%d bytes)", len(data))
 	}
+	// 按真实图片字节纠正扩展名：插件/旧缓存可能固定传 .png 而内容实际是 JPEG/GIF/WebP。
+	// 素材接口要求 file_name 与 content_type 一致，否则会以参数错误拒绝。
+	fileName = MaterialFileName(fileName, data)
 	sum := md5.Sum(data)
 	key := hex.EncodeToString(sum[:])
 
@@ -186,6 +189,39 @@ func (b *Bot) resolveMediaUpload(ctx context.Context, fileName string, data []by
 	b.mediaImages[key] = mediaImageEntry{URL: url, ID: id, Expire: now.Add(ttlDur), TTL: ttlDur, Created: now}
 	b.mediaImgMu.Unlock()
 	return url, nil
+}
+
+// MaterialFileName 返回与图片真实字节格式匹配的文件名（保留原主文件名）。
+//
+// 支持的图片格式：PNG→.png、JPEG→.jpg（.jpeg 保留）、GIF→.gif、WebP→.webp。
+// 非图片/无法识别的字节原样返回。ResolveMediaImage 内部会自动调用本函数，
+// 插件无需再担心缓存文件扩展名与实际格式不一致（如旧缓存/远程资源固定 .png
+// 但内容是 JPEG）导致素材库拒绝上传。
+func MaterialFileName(fileName string, data []byte) string {
+	want := ""
+	switch http.DetectContentType(data) {
+	case "image/png":
+		want = ".png"
+	case "image/jpeg":
+		want = ".jpg"
+	case "image/gif":
+		want = ".gif"
+	case "image/webp":
+		want = ".webp"
+	}
+	if want == "" {
+		return fileName
+	}
+	curExt := filepath.Ext(fileName)
+	lowerExt := strings.ToLower(curExt)
+	if lowerExt == want || (want == ".jpg" && lowerExt == ".jpeg") {
+		return fileName
+	}
+	base := strings.TrimSuffix(fileName, curExt)
+	if base == "" {
+		base = "image"
+	}
+	return base + want
 }
 
 // uploadMediaImage runs prepare -> PUT -> complete.

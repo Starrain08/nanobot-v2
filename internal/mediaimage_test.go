@@ -8,6 +8,8 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"image"
+	"image/jpeg"
 	"strings"
 	"sync"
 	"testing"
@@ -372,5 +374,51 @@ func TestImageContentTypeRejectsExtensionMismatch(t *testing.T) {
 	}
 	if ct, err := imageContentType("ok.jpg", jpeg); err != nil || ct != "image/jpeg" {
 		t.Fatalf("ct=%q err=%v", ct, err)
+	}
+}
+
+// 线上/旧缓存可能出现 .png 文件名里装 JPEG/GIF/WebP 字节：ResolveMediaImage 必须按真实字节
+// 自动纠正 file_name 扩展名，否则素材 prepare 会以 file_name/content_type 不一致拒绝
+// （mcfish 固定 mcfish.png、cybercat 旧缓存都踩过这个坑）。
+func TestResolveMediaImageCorrectsMismatchedExtension(t *testing.T) {
+	b, fp := newTestBot(t)
+	// 有效 JPEG 字节（最小 RGB 图）。
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	var jb bytes.Buffer
+	if err := jpeg.Encode(&jb, img, &jpeg.Options{Quality: 70}); err != nil {
+		t.Fatal(err)
+	}
+	data := jb.Bytes()
+	if _, err := b.ResolveMediaImage(context.Background(), "mcfish.png", data); err != nil {
+		t.Fatalf("ResolveMediaImage with mislabeled .png: %v", err)
+	}
+	var prep struct {
+		FileName    string `json:"file_name"`
+		ContentType string `json:"content_type"`
+	}
+	found := false
+	for _, r := range fp.Requests() {
+		if strings.HasSuffix(r.Path, "/v2/media-images/prepare") {
+			found = true
+			if err := json.Unmarshal(r.Body, &prep); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no media prepare request")
+	}
+	if prep.FileName != "mcfish.jpg" || prep.ContentType != "image/jpeg" {
+		t.Fatalf("prepare metadata = %+v, want file_name=mcfish.jpg content_type=image/jpeg", prep)
+	}
+	// 已经是正确扩展名时保持原名。
+	if got := MaterialFileName("chart.png", pngBytes(32)); got != "chart.png" {
+		t.Fatalf("MaterialFileName(png) = %q", got)
+	}
+	if got := MaterialFileName("path/to/photo.jpeg", data); got != "path/to/photo.jpeg" {
+		t.Fatalf("MaterialFileName(jpeg) = %q", got)
+	}
+	if got := MaterialFileName("note.txt", []byte("plain text")); got != "note.txt" {
+		t.Fatalf("MaterialFileName(non-image) = %q", got)
 	}
 }
