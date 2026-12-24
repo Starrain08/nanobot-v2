@@ -1,8 +1,15 @@
 package nb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+
+	_ "golang.org/x/image/webp"
 
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
@@ -42,7 +49,11 @@ func MarkdownParamKV(key string, values ...string) MarkdownParam {
 
 // MarkdownImage renders an image snippet for markdown content. url may be a
 // public http(s) URL or a qqbot-media:// reference returned by
-// Bot.UploadMediaImage. Zero width/height omits the size hint.
+// Bot.UploadMediaImage. QQ's Markdown image syntax expects the `#Wpx #Hpx` size
+// hint in alt text; without it some clients render only the alt/plain text.
+// Prefer MarkdownImageFromBytes for local images so missing dimensions are
+// filled from the real image bytes automatically. Zero width/height still omits
+// the hint for backwards compatibility.
 func MarkdownImage(alt, url string, width, height int) string {
 	size := ""
 	if width > 0 && height > 0 {
@@ -63,7 +74,41 @@ func (b *Bot) MarkdownImageFromBytes(ctx context.Context, data []byte, fileName,
 	if err != nil {
 		return "", err
 	}
+	// QQ 官方 Markdown 图片语法要求 alt 内带 #宽px #高px 尺寸提示；缺尺寸时
+	// 客户端可能只把 ![alt](url) 渲染成普通文本/alt。调用方传 0,0 时按真实
+	// 图片尺寸自动补齐（默认宽上限 640），与 wife/xiaotu 等成功插件保持一致。
+	if width <= 0 || height <= 0 {
+		if w, h, ok := MarkdownImageSize(data, 0); ok {
+			width, height = w, h
+		}
+	}
 	return MarkdownImage(alt, ref, width, height), nil
+}
+
+// MarkdownImageSize 从图片字节解析 Markdown 嵌入所需的显示尺寸。
+//
+// 宽超过 maxWidth（<=0 时默认 640）时按比例缩小高度；无法识别或非正尺寸返回
+// ok=false，由调用方决定固定占位尺寸或放弃图片。支持 PNG/JPEG/GIF/WebP。
+func MarkdownImageSize(data []byte, maxWidth int) (width, height int, ok bool) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	if maxWidth <= 0 {
+		maxWidth = 640
+	}
+	w, h := cfg.Width, cfg.Height
+	if w > maxWidth {
+		h = h * maxWidth / w
+		w = maxWidth
+	}
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	return w, h, true
 }
 
 // MarkdownAt 返回 markdown 正文里可用的 @ 标签。

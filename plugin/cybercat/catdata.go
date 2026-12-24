@@ -356,7 +356,14 @@ func (c *catInfo) markdownImage(ctx *zero.Ctx, alt string) (string, bool) {
 		fmt.Println("[cybercat] 上传猫图素材失败:", err)
 		return "", false
 	}
-	return nb.MarkdownImage(alt, ref, 0, 0), true
+	// QQ 官方 Markdown 图片语法是 ![alt #宽px #高px](url)。缺尺寸时部分
+	// 客户端只把图片语法当普通文本/alt 渲染（截图里只剩“bug的猫猫”）。
+	// 按真实图片尺寸生成（宽上限 640，等比缩放），和 wife/xiaotu/qqwife 一致。
+	w, h, ok := nb.MarkdownImageSize(data, 640)
+	if !ok {
+		w, h = 320, 240
+	}
+	return nb.MarkdownImage(alt, ref, w, h), true
 }
 
 var (
@@ -404,7 +411,7 @@ func init() {
 			// 图片是公网 URL，平台会自行转存；拿不到 URL 时退化成纯文字。
 			md := "## 吸猫\n\n**品种**：" + typeName
 			if strings.HasPrefix(url, "http") {
-				md += "\n\n" + nb.MarkdownImage("猫", url, 0, 0)
+				md += "\n\n" + nb.MarkdownImage("猫", url, 320, 240)
 			} else if img, ok := remoteImage(url); ok {
 				// 不是公网地址（极少见）：退回原生图片，单独一条
 				ctx.SendChain(message.Image(img), message.Text("品种: ", typeName))
@@ -431,7 +438,7 @@ func init() {
 		}
 		md := "## 吸" + typeOfcat + "\n\n**品种**：" + typeOfcat
 		if strings.HasPrefix(picurl, "http") {
-			md += "\n\n" + nb.MarkdownImage(typeOfcat, picurl, 0, 0)
+			md += "\n\n" + nb.MarkdownImage(typeOfcat, picurl, 320, 240)
 			ctx.SendChain(nb.MarkdownText(md))
 			return
 		}

@@ -379,7 +379,13 @@ func init() {
 					ref, uerr := b.ResolveMediaImage(uctx, nb.MaterialFileName("mcfish.png", pic), pic)
 					cancel()
 					if uerr == nil {
-						ctx.SendChain(nb.MarkdownSegment(mdBody + "\n\n" + nb.MarkdownImage(thingName, ref, 0, 0)))
+						// QQ Markdown 图片必须带 #宽px #高px 尺寸提示，否则客户端可能
+						// 只显示 alt 文本；按鱼获图真实尺寸生成（宽上限 320）。
+						w, h, ok := nb.MarkdownImageSize(pic, 320)
+						if !ok {
+							w, h = 160, 160
+						}
+						ctx.SendChain(nb.MarkdownSegment(mdBody + "\n\n" + nb.MarkdownImage(thingName, ref, w, h) + "\n\n"))
 						return
 					}
 					logrus.Warnln("[mcfish] 上传鱼获图片失败，退回原生图片:", uerr)

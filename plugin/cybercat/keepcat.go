@@ -183,7 +183,9 @@ func init() {
 			plain += "\n\n(图片已失效, 请重新发送“上传猫猫照片”换一张)"
 		}
 		if imgMD, ok := userInfo.markdownImage(ctx, userInfo.Name+"的猫猫"); ok {
-			ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain+"\n\n"+imgMD))
+			// 对齐 wife/qqwife/小土的成功写法：单独 markdown 消息（不附带
+			// message_reference 引用），图片语法带真实宽高，并以空行结尾。
+			ctx.SendChain(nb.MarkdownSegment(plain + "\n\n" + imgMD + "\n\n"))
 			return
 		}
 		if hasAvatar {

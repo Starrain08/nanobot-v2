@@ -72,8 +72,12 @@ func TestCatStatusLegacyJPEGCacheStoredAsPNG(t *testing.T) {
 	if !strings.Contains(got, "川建国") || !strings.Contains(got, "品种: 孙笑川猫") {
 		t.Fatalf("状态回复异常: %q", got)
 	}
-	if !strings.Contains(got, "![川建国的猫猫](qqbot-media://") {
-		t.Fatalf("图文消息里没有 qqbot-media 内嵌图片：%q", got)
+	// JPEG 是 8x8：Markdown 图片必须带真实宽高，缺尺寸时 QQ 可能只显示 alt 文本。
+	if !strings.Contains(got, "![川建国的猫猫 #8px #8px](qqbot-media://") {
+		t.Fatalf("图文消息里没有带真实宽高的 qqbot-media 内嵌图片：%q", got)
+	}
+	if !strings.HasSuffix(got, "\n\n") {
+		t.Fatalf("图文 markdown 应以空行结尾（对齐成功插件）：%q", got)
 	}
 	// 旧 .png 缓存应自愈为 .jpg，旧文件清理掉。
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {

@@ -115,8 +115,8 @@ func init() {
 			//  1. 文件名用 ASCII（卡面名里的中文/方括号可能被 prepare 拒绝）；
 			//  2. alt 不能为空；
 			//  3. 要带真实宽高（官方示例/xiaotu 都是 ![x #wpx #hpx](...)）。
+			w, h := thumbSize(thumb)
 			if b, ok := nb.BotOf(ctx.Event.SelfID); ok {
-				w, h := thumbSize(thumb)
 				// 文件名必须带扩展名：prepare 会校验 file_name 与 content_type 一致。
 				fname := "wife" + imageExt(thumb)
 				uctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -132,7 +132,7 @@ func init() {
 			// 素材库不可用时，先试公网图源（仍是单条 markdown）。
 			if u := wifeImageURL(card); u != "" {
 				ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID,
-					msgText+"\n\n"+nb.MarkdownImage("老婆", u, 0, 0)))
+					msgText+"\n\n"+nb.MarkdownImage("老婆", u, w, h)))
 				return
 			}
 			// 最后兜底：原生图片，保证有图（会分成两条）。

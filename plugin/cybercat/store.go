@@ -162,7 +162,8 @@ func init() {
 			"\n\n你想要买这只猫猫,\n请发送“叫xxx”为它取个名字吧~\n(发送“否”取消购买)"
 		preview := &catInfo{User: userInfo.User, Type: typeOfcat, Picurl: picurl}
 		if imgMD, ok := preview.markdownImage(ctx, typeOfcat+"猫猫"); ok {
-			ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain+"\n\n"+imgMD))
+			// 与猫猫状态一致：单条 markdown 图文、带真实宽高、不附带引用段。
+			ctx.SendChain(nb.MarkdownSegment(plain + "\n\n" + imgMD + "\n\n"))
 		} else {
 			ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain))
 			if hasPic {

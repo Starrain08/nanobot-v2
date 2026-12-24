@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/jpeg"
+	"image/png"
 	"strings"
 	"sync"
 	"testing"
@@ -420,5 +421,34 @@ func TestResolveMediaImageCorrectsMismatchedExtension(t *testing.T) {
 	}
 	if got := MaterialFileName("note.txt", []byte("plain text")); got != "note.txt" {
 		t.Fatalf("MaterialFileName(non-image) = %q", got)
+	}
+}
+
+// MarkdownImageFromBytes 在调用方传 0,0 时自动补齐真实尺寸，避免 QQ 把无尺寸的
+// ![alt](url) 当普通文本渲染；同时验证缩放上限与非法数据返回。
+func TestMarkdownImageFromBytesAutoSize(t *testing.T) {
+	b, _ := newTestBot(t)
+	img := image.NewRGBA(image.Rect(0, 0, 4, 3))
+	var pb bytes.Buffer
+	if err := png.Encode(&pb, img); err != nil {
+		t.Fatal(err)
+	}
+	md, err := b.MarkdownImageFromBytes(context.Background(), pb.Bytes(), "cat.png", "猫猫", 0, 0)
+	if err != nil {
+		t.Fatalf("MarkdownImageFromBytes: %v", err)
+	}
+	if !strings.HasPrefix(md, "![猫猫 #4px #3px](qqbot-media://") {
+		t.Fatalf("zero-size should auto-fill real dimensions, got %q", md)
+	}
+	big := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	var bb bytes.Buffer
+	if err := png.Encode(&bb, big); err != nil {
+		t.Fatal(err)
+	}
+	if w, h, ok := MarkdownImageSize(bb.Bytes(), 640); !ok || w != 640 || h != 360 {
+		t.Fatalf("MarkdownImageSize scaled = (%d,%d,%v), want (640,360,true)", w, h, ok)
+	}
+	if _, _, ok := MarkdownImageSize([]byte("not an image"), 640); ok {
+		t.Fatal("invalid bytes should report ok=false")
 	}
 }

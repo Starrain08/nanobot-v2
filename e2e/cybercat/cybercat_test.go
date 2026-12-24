@@ -177,6 +177,14 @@ func TestCatStatusMarkdownInlineImage(t *testing.T) {
 	if !strings.Contains(content, "![") || !strings.Contains(content, "qqbot-media://") {
 		t.Fatalf("markdown 里没有内嵌图片引用: %q", content)
 	}
+	// QQ Markdown 图片要求 alt 内带尺寸；测试图是 2x2 PNG。
+	if !strings.Contains(content, "![橘座的猫猫 #2px #2px](qqbot-media://") {
+		t.Fatalf("markdown 图片缺少真实宽高尺寸提示: %q", content)
+	}
+	// 对齐成功插件：图文单条 markdown 不附带 message_reference 引用段。
+	if _, hasRef := first["message_reference"]; hasRef {
+		t.Fatalf("图文 markdown 不应附带 message_reference: %v", first)
+	}
 	// 不应再拆出第二条图片消息。
 	select {
 	case r := <-h.fp.Sent:

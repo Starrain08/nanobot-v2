@@ -95,7 +95,7 @@ go run ./cmd/nanobot -config bots.yaml          # 多机器人 / Webhook
 | 结构化附件/引用附件 | ✅ | 事件字段 `attachments` 为顶层附件列表；`quoted_attachments` 为被引用消息的附件列表（递归包含嵌套元素）；`nb.MessageAttachments(ctx)` / `nb.QuotedAttachments(ctx)` 返回 `[]nb.Attachment`（url/filename/content_type/size/voice_wav_url/asr_refer_text）。`quoted` 消息段 `data["attachments"]` 同步携带 JSON。被引用旧消息/群文件即使从未给机器人发过原事件，平台也会在 `msg_elements[].attachments[]` 重新下发 URL；`raw_message` 同时保留 `[CQ:file/image,...]` 摘要兼容旧插件 |
 | Markdown / 键盘 | ✅ | `nb.MarkdownSegment` / `nb.MarkdownSegmentVerify` / `nb.KeyboardSegment`；群/单聊走 `msg_type=2`，频道走独立字段（无 `msg_type`） |
 | 素材库配额管理 | ✅ | 主动水位清理（85%→70%）+ 撞 `40035007` 强制清理（→60%）重试 + `/素材用量` 观测 |
-| Markdown 内嵌图片 | ✅ | `nb.MarkdownImage("说明", url, 800, 600)` / `Bot.MarkdownImageFromBytes(...)`；公网 URL 由平台转存，本地图片上传换 `qqbot-media://` 引用后内嵌，**文字与图片同一条消息**；**不支持 base64 / data URI** |
+| Markdown 内嵌图片 | ✅ | `nb.MarkdownImage("说明", url, 800, 600)` / `Bot.MarkdownImageFromBytes(...)`；公网 URL 由平台转存，本地图片上传换 `qqbot-media://` 引用后内嵌，**文字与图片同一条消息**；**不支持 base64 / data URI**。QQ 图片语法要求 alt 带 `#宽px #高px` 尺寸提示，缺尺寸时部分客户端只显示 alt 文本；`MarkdownImageFromBytes` 在宽高为 0 时自动按真实图片尺寸补齐，插件也可用 `nb.MarkdownImageSize(data, maxWidth)` |
 | ARK 结构化卡片 | ✅（需申请） | `nb.ArkSegment`，msg_type=3，模板 23/24/37，需平台运营开通 |
 | Embed 卡片 | ✅（仅频道） | `nb.EmbedSegment`，频道顶层 `embed` 字段（频道接口没有 `msg_type`） |
 | 素材（`media-images`） | ✅ | 本地图 → `qqbot-media://` 引用 → Markdown 内链；按 MD5 缓存，10MB/100 张限制。`ResolveMediaImage` 会按真实字节自动纠正 `file_name` 扩展名（`nb.MaterialFileName`，PNG/JPEG/GIF/WebP），避免缓存/远程资源固定 `.png` 实为 JPEG 等导致上传被拒 |
