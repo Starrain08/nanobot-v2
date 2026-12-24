@@ -112,7 +112,16 @@ func findAvatarCache(uid, gid int64) (string, []byte, bool) {
 		if err != nil {
 			continue
 		}
-		if _, ok := imageExt(data); ok {
+		if actualExt, ok := imageExt(data); ok {
+			// 旧版缓存曾把所有图片一律存成 .png（上游历史行为），里面可能是
+			// JPEG/GIF/WebP。这里按真实字节自愈成正确扩展名，否则后续素材库
+			// 上传会因 file_name 扩展名与 content_type 不一致而被拒绝。
+			if ext != actualExt {
+				if nf, err := saveAvatarCache(uid, gid, data); err == nil {
+					return nf, data, true
+				}
+				// 重命名失败也不影响取字节：返回原路径，上传时另按字节判断扩展名。
+			}
 			return f, data, true
 		}
 		// 空文件/半截文件/错误页, 删掉重建
@@ -319,29 +328,35 @@ func (c *catInfo) avatar(gid int64) (string, bool) {
 
 // markdownImage 把猫猫图片上传素材库并返回可内嵌 Markdown 的 qqbot-media 引用。
 // 这样喂猫/状态/购买预览可以把文字和图片放进同一条消息，不再被基座拆成两条。
-// 上传失败时退回公网 Picurl（普通猫）；仍失败返回 false，由调用方用原生图片兜底。
+//
+// 只有拿到本地图片字节并成功上传素材库才返回 markdown；上传/取图失败一律返回
+// false，由调用方用原生图片兜底。绝不再退回 c.Picurl 外链：外链常被 QQ 转存
+// 失败/防盗链/图源不可达，客户端会只显示 markdown 的 alt 文本（"川建国的猫猫"），
+// 看起来就是"图文一体发送但没有图片"。
 func (c *catInfo) markdownImage(ctx *zero.Ctx, alt string) (string, bool) {
 	f, data, ok := c.avatarData(ctx.Event.GroupID)
-	if ok && len(data) > 0 {
-		if bot, ok := nb.BotOf(ctx.Event.SelfID); ok {
-			ext := filepath.Ext(f)
-			if ext == "" {
-				ext = ".jpg"
-			}
-			uctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			ref, err := bot.ResolveMediaImage(uctx, "cybercat"+ext, data)
-			cancel()
-			if err == nil {
-				return nb.MarkdownImage(alt, ref, 0, 0), true
-			}
-			fmt.Println("[cybercat] 上传猫图素材失败:", err)
-		}
+	if !ok || len(data) == 0 {
+		return "", false
 	}
-	// 普通猫的 Picurl 是公网图，平台会自行转存；猫娘上传的 QQ 临时图不能用。
-	if c.Picurl != "" && strings.HasPrefix(c.Picurl, "http") && !isQQTempImage(c.Picurl) {
-		return nb.MarkdownImage(alt, c.Picurl, 0, 0), true
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		return "", false
 	}
-	return "", false
+	// 扩展名必须以真实图片字节为准，不能信旧缓存文件名（旧版可能把 JPEG 存成 .png）。
+	ext := "jpg"
+	if actualExt, ok := imageExt(data); ok {
+		ext = actualExt
+	} else if fext := strings.TrimPrefix(strings.ToLower(filepath.Ext(f)), "."); fext != "" {
+		ext = fext
+	}
+	uctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ref, err := bot.ResolveMediaImage(uctx, "cybercat."+ext, data)
+	cancel()
+	if err != nil {
+		fmt.Println("[cybercat] 上传猫图素材失败:", err)
+		return "", false
+	}
+	return nb.MarkdownImage(alt, ref, 0, 0), true
 }
 
 var (
