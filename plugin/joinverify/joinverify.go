@@ -219,20 +219,18 @@ func init() {
 	engine.OnFullMatch("入群验证状态", zero.OnlyGroup, zero.AdminPermission).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) { p.status(ctx) })
 
-	engine.OnFullMatchGroup([]string{"开启入群禁言"}, zero.OnlyGroup, zero.AdminPermission).
-		SetBlock(true).Handle(func(ctx *zero.Ctx) { p.setJoinMute(ctx, true) })
-	engine.OnFullMatchGroup([]string{"关闭入群禁言"}, zero.OnlyGroup, zero.AdminPermission).
-		SetBlock(true).Handle(func(ctx *zero.Ctx) { p.setJoinMute(ctx, false) })
-	muteRE := regexp.MustCompile(`^(?:入群验证禁言|设置入群验证禁言|入群禁言|设置入群禁言)\s*(开启|打开|开|是|on|true|关闭|取消|关|否|off|false)$`)
+	muteRE := regexp.MustCompile(`^入群验证禁言\s*(开启|关闭)$`)
 	muteOn := func(ctx *zero.Ctx) bool {
-		m := muteRE.FindStringSubmatch(strings.TrimSpace(textutilPlain(ctx)))
-		return m != nil
+		return muteRE.MatchString(strings.TrimSpace(textutilPlain(ctx)))
 	}
 	engine.On("message", zero.OnlyGroup, zero.AdminPermission, muteOn).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
-			p.setJoinMute(ctx, parseOnOff(ctx))
+			m := muteRE.FindStringSubmatch(strings.TrimSpace(textutilPlain(ctx)))
+			if len(m) >= 2 {
+				p.setJoinMute(ctx, m[1] == "开启")
+			}
 		})
-	timeoutRE := regexp.MustCompile(`^(?:设置)?入群验证超时(?:时间)?\s*(\d+)\s*秒?$`)
+	timeoutRE := regexp.MustCompile(`^入群验证超时\s*(\d+)$`)
 	timeoutRule := func(ctx *zero.Ctx) bool {
 		return timeoutRE.MatchString(strings.TrimSpace(textutilPlain(ctx)))
 	}
@@ -307,18 +305,6 @@ func (p *plugin) setConfig(gid int64, c config) {
 // textutilPlain 取消息纯文本（忽略 @ 段），与插件其它命令保持一致。
 func textutilPlain(ctx *zero.Ctx) string {
 	return textutil.Plain(ctx)
-}
-
-func parseOnOff(ctx *zero.Ctx) bool {
-	m := regexp.MustCompile(`(?i)(开启|打开|开|是|on|true|关闭|取消|关|否|off|false)$`).FindStringSubmatch(strings.TrimSpace(textutilPlain(ctx)))
-	if len(m) < 2 {
-		return false
-	}
-	switch strings.ToLower(m[1]) {
-	case "开启", "打开", "开", "是", "on", "true":
-		return true
-	}
-	return false
 }
 
 // setJoinMute 开启/关闭入群禁言。

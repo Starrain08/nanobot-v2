@@ -30,7 +30,7 @@ func TestMcFishDailyLimitSetting(t *testing.T) {
 	})
 
 	group := fmt.Sprintf("G_FISH_SET_%d", time.Now().UnixNano())
-	got := h.say(t, group, admin, "设置每人每天钓鱼次数 3", 5*time.Second)
+	got := h.say(t, group, admin, "设置钓鱼次数 3", 5*time.Second)
 	if !strings.Contains(got, "3") || !strings.Contains(got, "钓鱼次数上限") {
 		t.Fatalf("设置钓鱼次数回复异常: %q", got)
 	}
@@ -44,7 +44,7 @@ func TestMcFishDailyLimitSetting(t *testing.T) {
 	if got := h.say(t, group, admin, "设置钓鱼次数 0", 5*time.Second); !strings.Contains(got, "1~") {
 		t.Fatalf("非法值未被拒绝: %q", got)
 	}
-	if got := h.say(t, group, admin, "设置每日钓鱼次数 5", 5*time.Second); !strings.Contains(got, "5") {
+	if got := h.say(t, group, admin, "设置钓鱼次数 5", 5*time.Second); !strings.Contains(got, "5") {
 		t.Fatalf("设置每日钓鱼次数回复异常: %q", got)
 	}
 	if mcfish.FishLimit != 5 {
@@ -52,7 +52,7 @@ func TestMcFishDailyLimitSetting(t *testing.T) {
 	}
 	// 非超管不能设置（无回复、不改上限）。
 	h.n++
-	ev := fakeplatform.EventAs(group, "U_NOT_ADMIN", "member", "设置每人每天钓鱼次数 9", fmt.Sprintf("MSG_FSET_%d", h.n))
+	ev := fakeplatform.EventAs(group, "U_NOT_ADMIN", "member", "设置钓鱼次数 9", fmt.Sprintf("MSG_FSET_%d", h.n))
 	if err := h.bot.Feed(ev); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestMcFishDailyLimitSetting(t *testing.T) {
 		t.Fatalf("非超管操作改变了 FishLimit = %d", mcfish.FishLimit)
 	}
 	// 还原默认值
-	h.say(t, group, admin, "设置每人每天钓鱼次数 1000", 5*time.Second)
+	h.say(t, group, admin, "设置钓鱼次数 1000", 5*time.Second)
 	if mcfish.FishLimit != 1000 {
 		t.Fatalf("restore FishLimit = %d", mcfish.FishLimit)
 	}

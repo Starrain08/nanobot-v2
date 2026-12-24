@@ -25,9 +25,8 @@ type fishSettings struct {
 	DailyFishLimit int `json:"daily_fish_limit"`
 }
 
-// 支持的写法：设置钓鱼次数 N / 设置每日钓鱼次数 N / 设置每人每天钓鱼次数 N /
-// 设置每天钓鱼次数 N / 钓鱼次数设置 N / 设置钓鱼上限 N。
-var fishLimitSettingRE = regexp.MustCompile(`^(?:设置(?:每日|每天|每人每天)?钓鱼(?:次数|上限)(?:为)?|钓鱼(?:次数|上限)设置)\s*(\d+)$`)
+// 唯一指令：设置钓鱼次数 N（N 为每人每天钓鱼次数上限）。
+var fishLimitSettingRE = regexp.MustCompile(`^设置钓鱼次数\s*(\d+)$`)
 
 func fishSettingsPath() string {
 	return filepath.Join(engine.DataFolder(), fishSettingsFile)
