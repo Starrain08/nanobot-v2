@@ -27,11 +27,11 @@ type fishdb struct {
 	db sql.Sqlite
 }
 
-// FishLimit 钓鱼次数上限
+// FishLimit 每人每天钓鱼次数上限的当前值（默认 1000，可被超管用设置指令修改）。
 //
 // 上游是 50，这里放宽到 1000：官方机器人被动回复窗口内一次能回多条，
 // 单日 50 次在高频群里很快触顶，体验差。
-const FishLimit = 1000
+var FishLimit = defaultFishLimit
 
 // version 规则版本号
 const version = "5.6.2"
@@ -149,7 +149,8 @@ var (
 			"- 合成[xx竿|三叉戟]\n" +
 			"- 出售所有垃圾\n" +
 			"- 当前装备概率明细\n" +
-			"- 查看钓鱼规则\n",
+			"- 查看钓鱼规则\n" +
+			"- 设置钓鱼次数 N（超管，设置每人每天钓鱼次数上限）\n",
 		PublicDataFolder: "McFish",
 	}).ApplySingle(ctxext.DefaultSingle)
 	getdb = func(ctx *zero.Ctx) bool {
@@ -169,6 +170,9 @@ var (
 			}
 			dataMu.Lock()
 			err = loadArticles()
+			if err == nil {
+				loadFishSettingsLocked()
+			}
 			dataMu.Unlock()
 			if err != nil {
 				dbMu.Unlock()

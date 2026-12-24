@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/wdvxdr1123/ZeroBot/message"
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	"github.com/sirupsen/logrus"
 
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
@@ -36,6 +38,8 @@ type config struct {
 	Enabled     bool `json:"enabled"`
 	TimeoutSec  int  `json:"timeout_sec"`
 	MaxAttempts int  `json:"max_attempts"`
+	// JoinMute 开启后新成员入群先禁言，验证通过自动解除；失败/超时按原逻辑处理。
+	JoinMute bool `json:"join_mute,omitempty"`
 }
 
 func defaultConfig() config {
@@ -65,6 +69,7 @@ type session struct {
 	attempts int
 	cfg      config
 	test     bool // 测试模式：失败/超时不踢人
+	muted    bool // 本次会话是否已成功施加加入禁言
 	timer    *time.Timer
 }
 
@@ -139,6 +144,18 @@ func (s *session) stopTimer() {
 	}
 }
 
+func (s *session) setMuted(v bool) {
+	s.mu.Lock()
+	s.muted = v
+	s.mu.Unlock()
+}
+
+func (s *session) isMuted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.muted
+}
+
 // 题面发送失败后的重试策略。
 var (
 	retryDelay     = 60 * time.Second // 失败后等多久重新发题
@@ -164,7 +181,9 @@ func init() {
 		DisableOnDefault: false,
 		Brief:            "入群验证",
 		Help: "- /开启入群验证 / 关闭入群验证\n" +
-			"- /入群验证状态\n",
+			"- /入群验证状态\n" +
+			"- /入群验证禁言 开启|关闭（入群期间禁言，验证通过自动解除）\n" +
+			"- /入群验证超时 秒数（设置验证时限，默认 600 秒）\n",
 	})
 
 	// 新成员入群
@@ -200,6 +219,25 @@ func init() {
 	engine.OnFullMatch("入群验证状态", zero.OnlyGroup, zero.AdminPermission).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) { p.status(ctx) })
 
+	engine.OnFullMatchGroup([]string{"开启入群禁言"}, zero.OnlyGroup, zero.AdminPermission).
+		SetBlock(true).Handle(func(ctx *zero.Ctx) { p.setJoinMute(ctx, true) })
+	engine.OnFullMatchGroup([]string{"关闭入群禁言"}, zero.OnlyGroup, zero.AdminPermission).
+		SetBlock(true).Handle(func(ctx *zero.Ctx) { p.setJoinMute(ctx, false) })
+	muteRE := regexp.MustCompile(`^(?:入群验证禁言|设置入群验证禁言|入群禁言|设置入群禁言)\s*(开启|打开|开|是|on|true|关闭|取消|关|否|off|false)$`)
+	muteOn := func(ctx *zero.Ctx) bool {
+		m := muteRE.FindStringSubmatch(strings.TrimSpace(textutilPlain(ctx)))
+		return m != nil
+	}
+	engine.On("message", zero.OnlyGroup, zero.AdminPermission, muteOn).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) {
+			p.setJoinMute(ctx, parseOnOff(ctx))
+		})
+	timeoutRE := regexp.MustCompile(`^(?:设置)?入群验证超时(?:时间)?\s*(\d+)\s*秒?$`)
+	timeoutRule := func(ctx *zero.Ctx) bool {
+		return timeoutRE.MatchString(strings.TrimSpace(textutilPlain(ctx)))
+	}
+	engine.On("message", zero.OnlyGroup, zero.AdminPermission, timeoutRule).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) { p.setTimeoutCommand(ctx, timeoutRE) })
 	engine.OnFullMatchGroup([]string{"测试入群验证", "入群验证测试"}, zero.OnlyGroup, zero.AdminPermission).
 		SetBlock(true).Handle(func(ctx *zero.Ctx) { p.startTest(ctx) })
 }
@@ -266,6 +304,70 @@ func (p *plugin) setConfig(gid int64, c config) {
 
 // ---- 指令 ----
 
+// textutilPlain 取消息纯文本（忽略 @ 段），与插件其它命令保持一致。
+func textutilPlain(ctx *zero.Ctx) string {
+	return textutil.Plain(ctx)
+}
+
+func parseOnOff(ctx *zero.Ctx) bool {
+	m := regexp.MustCompile(`(?i)(开启|打开|开|是|on|true|关闭|取消|关|否|off|false)$`).FindStringSubmatch(strings.TrimSpace(textutilPlain(ctx)))
+	if len(m) < 2 {
+		return false
+	}
+	switch strings.ToLower(m[1]) {
+	case "开启", "打开", "开", "是", "on", "true":
+		return true
+	}
+	return false
+}
+
+// setJoinMute 开启/关闭入群禁言。
+func (p *plugin) setJoinMute(ctx *zero.Ctx, on bool) {
+	gid := ctx.Event.GroupID
+	c := p.configOf(gid)
+	c.JoinMute = on
+	p.setConfig(gid, c)
+	if on {
+		if bot, ok := nb.BotOf(ctx.Event.SelfID); ok && !bot.InGroupAdmin(context.Background(), gid) {
+			reply(ctx, "入群禁言已记录开启，但机器人不是本群管理员，实际禁言/解禁可能失败。\n"+
+				"入群禁言：新成员入群后会被禁言，验证通过后自动解除（仅能禁言普通成员）。")
+			return
+		}
+		reply(ctx, "入群禁言已开启：新成员入群后会被禁言，验证通过后自动解除。\n"+
+			"（需要机器人是群管理员且有禁言权限，平台仅允许禁言普通成员）")
+		return
+	}
+	reply(ctx, "入群禁言已关闭。")
+}
+
+// setTimeoutCommand 设置本群入群验证超时时间（秒）。
+func (p *plugin) setTimeoutCommand(ctx *zero.Ctx, re *regexp.Regexp) {
+	m := re.FindStringSubmatch(strings.TrimSpace(textutilPlain(ctx)))
+	if len(m) < 2 {
+		return
+	}
+	sec, err := strconv.Atoi(m[1])
+	if err != nil || sec < 1 || sec > 30*24*3600 {
+		reply(ctx, "超时时间必须是 1~2592000 秒（最多 30 天）。")
+		return
+	}
+	gid := ctx.Event.GroupID
+	c := p.configOf(gid)
+	c.TimeoutSec = sec
+	p.setConfig(gid, c)
+	reply(ctx, "入群验证超时时间已设置为 %d 秒（%s）。\n对新加入的成员生效。", sec, formatTimeout(sec))
+}
+
+func formatTimeout(sec int) string {
+	if sec%3600 == 0 {
+		return fmt.Sprintf("%d 小时", sec/3600)
+	}
+	if sec%60 == 0 {
+		return fmt.Sprintf("%d 分钟", sec/60)
+	}
+	return fmt.Sprintf("%d 秒", sec)
+}
+
 func (p *plugin) setEnabled(ctx *zero.Ctx, on bool) {
 	gid := ctx.Event.GroupID
 	bot, ok := nb.BotOf(ctx.Event.SelfID)
@@ -314,7 +416,11 @@ func (p *plugin) status(ctx *zero.Ctx) {
 		}
 	}
 	p.mu.Unlock()
-	reply(ctx, "入群验证：%s\n· 时限：%d 秒\n· 次数：%d 次\n· 当前待验证：%d 人", state, c.TimeoutSec, c.MaxAttempts, pending)
+	muteState := "关闭"
+	if c.JoinMute {
+		muteState = "开启"
+	}
+	reply(ctx, "入群验证：%s\n· 入群禁言：%s\n· 时限：%d 秒\n· 次数：%d 次\n· 当前待验证：%d 人", state, muteState, c.TimeoutSec, c.MaxAttempts, pending)
 }
 
 // ---- 主流程 ----
@@ -334,7 +440,56 @@ func (p *plugin) startTest(ctx *zero.Ctx) {
 	p.start(ctx, ctx.Event.UserID, c, true)
 }
 
+// muteMember 在入群时禁言新成员，mute_expire_at 设为验证时限 + 重试宽限。
+// 平台要求 op=add/update/del；解除禁言用 op=del。
+func (p *plugin) muteMember(ctx *zero.Ctx, s *session) error {
+	if !s.cfg.JoinMute || s.test {
+		return nil
+	}
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		return fmt.Errorf("拿不到机器人实例")
+	}
+	gOID, ok1 := bot.IDs().OID(s.key.gid)
+	mOID, ok2 := bot.IDs().OID(s.key.uid)
+	if !ok1 || !ok2 {
+		return fmt.Errorf("拿不到群/成员 OpenID")
+	}
+	// 平台单次禁言上限是 30 天；验证时限本身最多也设为 30 天，所以加宽限后要夹紧。
+	muteDur := time.Duration(s.cfg.TimeoutSec)*time.Second + 5*time.Minute
+	if maxMute := 30 * 24 * time.Hour; muteDur > maxMute {
+		muteDur = maxMute
+	}
+	expire := time.Now().Add(muteDur).Format(time.RFC3339)
+	if err := bot.SetMute(context.Background(), gOID, []nb.MuteOp{{
+		Op: "add", MemberOpenID: mOID, MuteExpireAt: expire,
+	}}); err != nil {
+		return err
+	}
+	s.setMuted(true)
+	return nil
+}
+
+func (p *plugin) unmuteMember(ctx *zero.Ctx, gid, uid int64) error {
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		return fmt.Errorf("拿不到机器人实例")
+	}
+	gOID, ok1 := bot.IDs().OID(gid)
+	mOID, ok2 := bot.IDs().OID(uid)
+	if !ok1 || !ok2 {
+		return fmt.Errorf("拿不到群/成员 OpenID")
+	}
+	return bot.SetMute(context.Background(), gOID, []nb.MuteOp{{
+		Op: "del", MemberOpenID: mOID,
+	}})
+}
+
 func (p *plugin) start(ctx *zero.Ctx, uid int64, c config, test bool) {
+	p.startSession(ctx, uid, c, test, false)
+}
+
+func (p *plugin) startSession(ctx *zero.Ctx, uid int64, c config, test bool, alreadyMuted bool) {
 	key := sessionKey{gid: ctx.Event.GroupID, uid: uid}
 	p.mu.Lock()
 	if old, ok := p.sessions[key]; ok {
@@ -345,15 +500,20 @@ func (p *plugin) start(ctx *zero.Ctx, uid int64, c config, test bool) {
 	s := &session{
 		key: key, ch: ch, selected: map[string]bool{},
 		started: time.Now(), cfg: c, test: test,
+		muted: alreadyMuted && c.JoinMute && !test,
 	}
 	s.deadline = s.started.Add(time.Duration(c.TimeoutSec) * time.Second)
-	_ = s
 	p.sessions[key] = s
 	timeout := time.Duration(c.TimeoutSec) * time.Second
 	p.mu.Unlock()
 
 	if test {
 		sendText(ctx, "（测试模式，不会踢人）")
+	} else if c.JoinMute && !alreadyMuted {
+		if err := p.muteMember(ctx, s); err != nil {
+			logrus.Warnf("[joinverify] 入群禁言失败（gid=%d uid=%d）: %v", key.gid, key.uid, err)
+			sendText(ctx, "入群禁言设置失败："+err.Error()+"\n（请确认机器人是群管理员且有禁言权限；验证仍会继续）")
+		}
 	}
 	if !p.sendChallenge(ctx, s, "") {
 		p.abortAndRetry(ctx, s, "题面发送失败")
@@ -540,8 +700,18 @@ func (p *plugin) judge(ctx *zero.Ctx, s *session) {
 
 	if ok {
 		spent := int(time.Since(s.started).Seconds())
+		wasMuted := s.isMuted()
 		p.finish(s)
-		sendText(ctx, fmt.Sprintf("验证通过，用时 %d 秒。", spent))
+		text := fmt.Sprintf("验证通过，用时 %d 秒。", spent)
+		if wasMuted {
+			if err := p.unmuteMember(ctx, s.key.gid, s.key.uid); err != nil {
+				logrus.Warnf("[joinverify] 验证通过但解除禁言失败（gid=%d uid=%d）: %v", s.key.gid, s.key.uid, err)
+				text += "\n（解除禁言失败：" + err.Error() + "）"
+			} else {
+				s.setMuted(false)
+			}
+		}
+		sendText(ctx, text)
 		return
 	}
 	if left := s.bumpAttempt(); left <= 0 {
@@ -557,6 +727,7 @@ func (p *plugin) judge(ctx *zero.Ctx, s *session) {
 // 题面没发出去时不该让用户面对一个"没有题"的验证，也不该计一次错误；
 // 直接结束会话，等一会儿重新开始（最多 maxSendRetries 次）。
 func (p *plugin) abortAndRetry(ctx *zero.Ctx, s *session, reason string) {
+	wasMuted := s.isMuted()
 	key := s.key
 	p.finish(s)
 
@@ -569,6 +740,11 @@ func (p *plugin) abortAndRetry(ctx *zero.Ctx, s *session, reason string) {
 		p.mu.Lock()
 		delete(p.sendFail, key)
 		p.mu.Unlock()
+		if wasMuted {
+			if err := p.unmuteMember(ctx, key.gid, key.uid); err != nil {
+				logrus.Warnf("[joinverify] 放弃验证后解除禁言失败（gid=%d uid=%d）: %v", key.gid, key.uid, err)
+			}
+		}
 		sendText(ctx, fmt.Sprintf("%s，已重试 %d 次仍未成功，请管理员检查机器人权限后手动重新验证。", reason, n-1))
 		return
 	}
@@ -582,7 +758,7 @@ func (p *plugin) abortAndRetry(ctx *zero.Ctx, s *session, reason string) {
 			return // 已经重新开始了
 		}
 		p.mu.Unlock()
-		p.start(ctx, key.uid, s.cfg, s.test)
+		p.startSession(ctx, key.uid, s.cfg, s.test, wasMuted)
 	})
 }
 
