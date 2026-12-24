@@ -554,6 +554,22 @@ func (u *URLUploader) Resolve(ctx context.Context, scene Scene, target, ref stri
 	return u.Bot.UploadByURL(ctx, scene, target, ref, fileType)
 }
 
+// namedUploader 是 Uploader 的可选增强接口：允许传入展示文件名。
+// 自定义 Uploader 不实现时退回原 Resolve，保持接口兼容。
+type namedUploader interface {
+	ResolveNamed(ctx context.Context, scene Scene, target, ref, displayName string, fileType int) (string, error)
+}
+
+func (b *Bot) resolveMedia(ctx context.Context, scene Scene, target, ref, displayName string, fileType int) (string, error) {
+	if b.uploader == nil {
+		return "", fmt.Errorf("%w: no uploader configured", ErrUnsupported)
+	}
+	if nu, ok := b.uploader.(namedUploader); ok {
+		return nu.ResolveNamed(ctx, scene, target, ref, displayName, fileType)
+	}
+	return b.uploader.Resolve(ctx, scene, target, ref, fileType)
+}
+
 // buildPost converts OneBot segments into a MessagePost.
 //
 // extra holds additional media segments that must be sent as separate messages
@@ -644,7 +660,13 @@ func (b *Bot) buildPost(ctx context.Context, scene Scene, target string, msg mes
 			if ref == "" {
 				ref = seg.Data["url"]
 			}
-			info, err := b.uploader.Resolve(ctx, scene, target, ref, ft)
+			// message.File(file, name) 的展示名在 Data["name"]；兼容 file_name。
+			// 旧实现只让上传器取本地路径 basename，指定文件名会被丢弃。
+			displayName := seg.Data["name"]
+			if displayName == "" {
+				displayName = seg.Data["file_name"]
+			}
+			info, err := b.resolveMedia(ctx, scene, target, ref, displayName, ft)
 			if err != nil {
 				return nil, nil, err
 			}

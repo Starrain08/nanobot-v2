@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -366,5 +368,150 @@ func TestChunkedUploadMultipleOneBasedParts(t *testing.T) {
 	want := []int{1, 2, 3}
 	if len(indexes) != 3 || indexes[0] != want[0] || indexes[1] != want[1] || indexes[2] != want[2] {
 		t.Fatalf("finish indexes = %v, want %v", indexes, want)
+	}
+}
+
+// file_info 缓存必须按 scene 隔离：群上传的 file_info 不能复用到单聊。
+func TestUploadCacheIsSceneScoped(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	data := []byte("same image bytes for both scenes")
+	ctx := context.Background()
+	fiGroup, err := b.UploadBytes(ctx, nb.SceneGroup, "G1", "x.png", data, 1)
+	if err != nil {
+		t.Fatalf("group upload: %v", err)
+	}
+	fiC2C, err := b.UploadBytes(ctx, nb.SceneC2C, "U1", "x.png", data, 1)
+	if err != nil {
+		t.Fatalf("c2c upload: %v", err)
+	}
+	if fiGroup != "FILE_INFO_DIRECT" || fiC2C != "FILE_INFO_DIRECT_C2C" {
+		t.Fatalf("unexpected file_info group=%q c2c=%q", fiGroup, fiC2C)
+	}
+	var groupUploads, userUploads int
+	for _, r := range fp.Requests() {
+		if !strings.HasSuffix(r.Path, "/files") {
+			continue
+		}
+		switch {
+		case strings.Contains(r.Path, "/v2/groups/"):
+			groupUploads++
+		case strings.Contains(r.Path, "/v2/users/"):
+			userUploads++
+		}
+	}
+	if groupUploads != 1 || userUploads != 1 {
+		t.Fatalf("uploads group=%d user=%d, want 1/1 (cache must not cross scenes)", groupUploads, userUploads)
+	}
+}
+
+// 同一场景、同一份字节但 fileType 不同（图片/文件）也不能共用 file_info。
+func TestUploadCacheIsFileTypeScoped(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	data := []byte("same bytes different file_type")
+	ctx := context.Background()
+	if _, err := b.UploadBytes(ctx, nb.SceneGroup, "G1", "same.bin", data, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.UploadBytes(ctx, nb.SceneGroup, "G1", "same.bin", data, 4); err != nil {
+		t.Fatal(err)
+	}
+	n := fp.Count(func(r fakeplatform.Request) bool { return strings.HasSuffix(r.Path, "/files") })
+	if n != 2 {
+		t.Fatalf("upload calls = %d, want 2 (different file_type must not hit cache)", n)
+	}
+}
+
+// 标准 SILK v3（#!SILK_V3）自动补腾讯头 0x02；已有腾讯头不能重复加。
+func TestUploadNormalizesStandardSilkHeader(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	plain := []byte("#!SILK_V3" + "payload-plain")
+	tencent := append([]byte{0x02}, []byte("#!SILK_V3"+"payload-tencent")...)
+	if _, err := b.UploadBytes(context.Background(), nb.SceneGroup, "G1", "a.silk", plain, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.UploadBytes(context.Background(), nb.SceneGroup, "G1", "b.silk", tencent, 3); err != nil {
+		t.Fatal(err)
+	}
+	var decoded [][]byte
+	for _, r := range fp.Requests() {
+		if !strings.HasSuffix(r.Path, "/files") {
+			continue
+		}
+		var body struct {
+			FileData string `json:"file_data"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		raw, err := base64.StdEncoding.DecodeString(body.FileData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded = append(decoded, raw)
+	}
+	if len(decoded) != 2 {
+		t.Fatalf("upload requests = %d, want 2", len(decoded))
+	}
+	wantPlain := append([]byte{0x02}, plain...)
+	if string(decoded[0]) != string(wantPlain) {
+		t.Fatalf("plain silk upload bytes = %x, want %x", decoded[0], wantPlain)
+	}
+	if string(decoded[1]) != string(tencent) {
+		t.Fatalf("tencent silk was modified: %x, want %x", decoded[1], tencent)
+	}
+	// 非语音 file_type 不改写文件头。
+	fp2 := fakeplatform.New()
+	defer fp2.Close()
+	b2 := newBot(t, fp2)
+	if _, err := b2.UploadBytes(context.Background(), nb.SceneGroup, "G1", "a.txt", plain, 4); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range fp2.Requests() {
+		if !strings.HasSuffix(r.Path, "/files") {
+			continue
+		}
+		var body struct {
+			FileData string `json:"file_data"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		raw, _ := base64.StdEncoding.DecodeString(body.FileData)
+		if string(raw) != string(plain) {
+			t.Fatalf("file_type=4 silk-like bytes were modified: %x", raw)
+		}
+	}
+}
+
+// message.File(file, "展示名") 的上传 file_name 应使用指定展示名而不是本地 basename。
+func TestFileSegmentDisplayNameHonored(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	b := newBot(t, fp)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "local-name.txt")
+	if err := os.WriteFile(path, []byte("file body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Feed(fakeplatform.Event("G_NAME", "U1", "hi", "MSG_NAME"))
+	drain(t, b)
+	ref := "file:///" + filepath.ToSlash(path)
+	if _, err := b.SendGroup(context.Background(), "G_NAME", message.Message{message.File(ref, "展示名称.txt")}); err != nil {
+		t.Fatalf("send file: %v", err)
+	}
+	var gotName string
+	for _, r := range fp.Requests() {
+		if strings.HasSuffix(r.Path, "/files") {
+			var body struct {
+				FileName string `json:"file_name"`
+			}
+			_ = json.Unmarshal(r.Body, &body)
+			gotName = body.FileName
+		}
+	}
+	if gotName != "展示名称.txt" {
+		t.Fatalf("uploaded file_name = %q, want 展示名称.txt", gotName)
 	}
 }

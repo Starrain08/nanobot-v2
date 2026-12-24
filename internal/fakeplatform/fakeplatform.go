@@ -403,6 +403,11 @@ func (p *Platform) user(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]interface{}{"id": id, "timestamp": "2026-11-12T18:00:00+08:00"})
 
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files"):
+		// C2C 富媒体直传占位响应（file_info 与群聊返回值区分，便于验证缓存按场景隔离）。
+		writeJSON(w, map[string]interface{}{
+			"file_uuid": "uuid_c2c_direct", "file_info": "FILE_INFO_DIRECT_C2C", "ttl": 300,
+		})
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
 		rec := Request{Method: r.Method, Path: r.URL.Path, Body: body}
 		p.mu.Lock()

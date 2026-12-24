@@ -137,6 +137,7 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 	quoteExt := parseSceneExt(ev.MessageScene)
 	refIdx := quoteExt["ref_msg_idx"]
 	quoteText, quoteAuthor := "", ""
+	quotedAtts := quotedAttachments(&ev)
 	if len(ev.MsgElements) > 0 {
 		el, ok := findMsgElement(ev.MsgElements, refIdx)
 		if !ok {
@@ -175,6 +176,12 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 				"time":     strconv.FormatInt(target.At.Unix(), 10),
 			}
 		}
+		// 被引用消息的附件（文件/图片/视频/语音）单独放进 quoted 段与事件字段。
+		// 平台在引用事件里会重新下发原附件 URL，即使机器人从未收到原消息事件；
+		// 插件不用解析 raw_message 里的 CQ 码就能拿到可下载链接。
+		if raw, err := json.Marshal(quotedAtts); err == nil && len(quotedAtts) > 0 {
+			data["attachments"] = string(raw)
+		}
 		segs = append(segs, message.Segment{Type: "quoted", Data: data})
 	}
 	if quoteSummary != "" {
@@ -205,16 +212,18 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 	}
 
 	m := map[string]interface{}{
-		"post_type":    "message",
-		"message_type": "group",
-		"sub_type":     "normal",
-		"time":         ev.Timestamp.Unix(),
-		"self_id":      b.selfID,
-		"user_id":      uid,
-		"group_id":     gid,
-		"message_id":   mid,
-		"raw_message":  buildRawMessage(&ev),
-		"message":      segs,
+		"post_type":          "message",
+		"message_type":       "group",
+		"sub_type":           "normal",
+		"time":               ev.Timestamp.Unix(),
+		"self_id":            b.selfID,
+		"user_id":            uid,
+		"group_id":           gid,
+		"message_id":         mid,
+		"attachments":        ev.Attachments,
+		"quoted_attachments": quotedAtts,
+		"raw_message":        buildRawMessage(&ev),
+		"message":            segs,
 		"sender": map[string]interface{}{
 			"user_id":  uid,
 			"nickname": senderNickname(ev.Author.Username, ev.Author.MemberNickname),
@@ -257,6 +266,14 @@ func (b *Bot) onC2CMessage(p *Payload) {
 		return b.ids.IID("user", oid)
 	})
 	segs = append(segs, b.attachmentSegments(ev.Attachments)...)
+	quotedAtts := quotedAttachments(&ev)
+	if ev.MessageType == 103 || len(ev.MsgElements) > 0 {
+		data := map[string]string{"resolved": "0"}
+		if raw, err := json.Marshal(quotedAtts); err == nil && len(quotedAtts) > 0 {
+			data["attachments"] = string(raw)
+		}
+		segs = append(segs, message.Segment{Type: "quoted", Data: data})
+	}
 	b.rememberPerson(0, uid, ev.Author.Username, "", "", ev.Author.Avatar)
 	for _, m := range ev.Mentions {
 		oid := m.UserOpenID
@@ -270,16 +287,18 @@ func (b *Bot) onC2CMessage(p *Payload) {
 	}
 
 	b.emit(map[string]interface{}{
-		"post_type":    "message",
-		"message_type": "private",
-		"sub_type":     "friend",
-		"time":         ev.Timestamp.Unix(),
-		"self_id":      b.selfID,
-		"user_id":      uid,
-		"group_id":     int64(0),
-		"message_id":   mid,
-		"raw_message":  buildRawMessage(&ev),
-		"message":      segs,
+		"post_type":          "message",
+		"message_type":       "private",
+		"sub_type":           "friend",
+		"time":               ev.Timestamp.Unix(),
+		"self_id":            b.selfID,
+		"user_id":            uid,
+		"group_id":           int64(0),
+		"message_id":         mid,
+		"attachments":        ev.Attachments,
+		"quoted_attachments": quotedAtts,
+		"raw_message":        buildRawMessage(&ev),
+		"message":            segs,
 		"sender": map[string]interface{}{
 			"user_id":  uid,
 			"nickname": senderNickname(ev.Author.Username, ev.Author.MemberNickname),
@@ -318,6 +337,7 @@ func (b *Bot) onGuildMessage(p *Payload) {
 		"channel_id":   ev.ChannelID,
 		"user_id":      int64(0),
 		"message_id":   ev.ID,
+		"attachments":  ev.Attachments,
 		"raw_message":  rawText(ev.Content),
 		"message":      segs,
 		"sender": map[string]interface{}{
@@ -831,7 +851,7 @@ func quoteSummary(ev *MessageEvent) string {
 		}
 		b.WriteString(" : " + txt)
 	}
-	for _, a := range el.Attachments {
+	for _, a := range elementAttachments(el) {
 		b.WriteString(" " + attachmentCQ(a))
 	}
 	// 嵌套元素（引用套引用/合并转发）：只记层数与文本，避免日志爆炸
@@ -902,14 +922,63 @@ func (b *Bot) attachmentSegments(list []Attachment) []message.Segment {
 			if u == "" {
 				u = a.URL
 			}
-			out = append(out, message.Record(u))
+			seg := message.Record(u)
+			seg.Data["url"] = u
+			if a.VoiceWavURL != "" {
+				seg.Data["voice_wav_url"] = a.VoiceWavURL
+			}
+			if a.URL != "" && a.URL != u {
+				seg.Data["voice_original_url"] = a.URL
+			}
+			if a.ASRReferText != "" {
+				seg.Data["asr_refer_text"] = a.ASRReferText
+			}
+			out = append(out, seg)
 		case strings.HasPrefix(a.ContentType, "video/"):
-			out = append(out, message.Video(a.URL))
+			seg := message.Video(a.URL)
+			seg.Data["url"] = a.URL
+			out = append(out, seg)
 		case a.ContentType == "file":
-			out = append(out, message.File(a.URL, a.Filename))
+			seg := message.File(a.URL, a.Filename)
+			seg.Data["url"] = a.URL
+			if a.Filename != "" {
+				seg.Data["file_name"] = a.Filename
+			}
+			out = append(out, seg)
 		}
 	}
 	return out
+}
+
+// quotedElement 取被引用的消息元素：优先按 ref_msg_idx 匹配，匹配不到退回第一个。
+func quotedElement(ev *MessageEvent) (MsgElement, bool) {
+	if ev == nil || len(ev.MsgElements) == 0 {
+		return MsgElement{}, false
+	}
+	ref := parseSceneExt(ev.MessageScene)["ref_msg_idx"]
+	if el, ok := findMsgElement(ev.MsgElements, ref); ok {
+		return el, true
+	}
+	return ev.MsgElements[0], true
+}
+
+// elementAttachments 递归收集一条消息元素（含嵌套引用/合并转发）携带的附件。
+func elementAttachments(el MsgElement) []Attachment {
+	out := append([]Attachment(nil), el.Attachments...)
+	for _, sub := range el.MsgElements {
+		out = append(out, elementAttachments(sub)...)
+	}
+	return out
+}
+
+// quotedAttachments 返回被引用消息元素携带的附件（递归嵌套）。
+// 平台引用旧消息/群文件时会重新下发原附件 URL，即使原消息事件从未到达机器人。
+func quotedAttachments(ev *MessageEvent) []Attachment {
+	el, ok := quotedElement(ev)
+	if !ok {
+		return nil
+	}
+	return elementAttachments(el)
 }
 
 // parseContent turns the platform content markup into OneBot segments.

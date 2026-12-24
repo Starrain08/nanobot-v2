@@ -1,6 +1,7 @@
 package nb
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -59,6 +60,19 @@ type DefaultUploader struct{ Bot *Bot }
 
 // Resolve implements Uploader.
 func (u *DefaultUploader) Resolve(ctx context.Context, scene Scene, target, ref string, fileType int) (string, error) {
+	return u.ResolveNamed(ctx, scene, target, ref, "", fileType)
+}
+
+// ResolveNamed 是 Resolve 的增强版：displayName 非空时作为上传/展示文件名。
+// ZeroBot 的 message.File(file, name) 把展示名放在 Data["name"]，旧实现只取
+// 本地路径的 filepath.Base，导致 QQ 文件卡片始终显示真实文件名而不是指定名称。
+func (u *DefaultUploader) ResolveNamed(ctx context.Context, scene Scene, target, ref, displayName string, fileType int) (string, error) {
+	nameOr := func(fallback string) string {
+		if displayName != "" {
+			return displayName
+		}
+		return fallback
+	}
 	switch {
 	case strings.HasPrefix(ref, "http://"), strings.HasPrefix(ref, "https://"):
 		return u.Bot.UploadByURL(ctx, scene, target, ref, fileType)
@@ -68,7 +82,7 @@ func (u *DefaultUploader) Resolve(ctx context.Context, scene Scene, target, ref 
 		if err != nil {
 			return "", fmt.Errorf("decode base64 media: %w", err)
 		}
-		return u.Bot.UploadBytes(ctx, scene, target, "media.bin", raw, fileType)
+		return u.Bot.UploadBytes(ctx, scene, target, nameOr("media.bin"), raw, fileType)
 
 	case strings.HasPrefix(ref, "file:///"):
 		path := ref[len("file:///"):]
@@ -76,14 +90,14 @@ func (u *DefaultUploader) Resolve(ctx context.Context, scene Scene, target, ref 
 		if err != nil {
 			return "", fmt.Errorf("read media %s: %w", path, err)
 		}
-		return u.Bot.UploadBytes(ctx, scene, target, filepath.Base(path), raw, fileType)
+		return u.Bot.UploadBytes(ctx, scene, target, nameOr(filepath.Base(path)), raw, fileType)
 
 	case ref != "" && (strings.HasPrefix(ref, "/") || strings.Contains(ref, ":\\")):
 		raw, err := os.ReadFile(filepath.FromSlash(ref))
 		if err != nil {
 			return "", fmt.Errorf("read media %s: %w", ref, err)
 		}
-		return u.Bot.UploadBytes(ctx, scene, target, filepath.Base(ref), raw, fileType)
+		return u.Bot.UploadBytes(ctx, scene, target, nameOr(filepath.Base(ref)), raw, fileType)
 	}
 	return "", fmt.Errorf("%w: cannot resolve media %q", ErrUnsupported, ref)
 }
@@ -93,13 +107,31 @@ func (b *Bot) UploadBytes(ctx context.Context, scene Scene, target, fileName str
 	if len(data) == 0 {
 		return "", fmt.Errorf("empty media")
 	}
-	if fi, ok := b.cachedMedia(fileName, data); ok {
+	data = normalizeSilk(data, fileType)
+	if fi, ok := b.cachedMedia(scene, fileType, fileName, data); ok {
 		return fi, nil
 	}
 	if len(data) <= directUploadLimit {
 		return b.uploadDirect(ctx, scene, target, fileName, data, fileType)
 	}
 	return b.uploadChunked(ctx, scene, target, fileName, data, fileType)
+}
+
+// normalizeSilk 把普通 SILK v3 文件转成 QQ/微信兼容的腾讯头。
+//
+// 实机验证：直接发标准编码器产出的 `#!SILK_V3...`（file_type=3）会被平台
+// 拒绝 40034002 富媒体文件格式不支持；加上 0x02 前缀（`\x02#!SILK_V3...`，
+// silk_v3_encoder -tencent 的输出）后发送成功。这里只在普通头时补一个 0x02，
+// 已有腾讯头或其它文件类型原样透传；规范化发生在缓存/哈希/上传之前，
+// 因此 file_info 缓存键与实际上传字节保持一致。
+func normalizeSilk(data []byte, fileType int) []byte {
+	if fileType != 3 || !bytes.HasPrefix(data, []byte("#!SILK_V3")) {
+		return data
+	}
+	out := make([]byte, 0, len(data)+1)
+	out = append(out, 0x02)
+	out = append(out, data...)
+	return out
 }
 
 // uploadDirect sends base64 file_data in one request (≤5MB).
@@ -112,9 +144,12 @@ func (b *Bot) uploadDirect(ctx context.Context, scene Scene, target, fileName st
 	}
 	var out FileUploadResponse
 	if err := b.api.Do(ctx, "POST", filesPath(scene, target), body, &out); err != nil {
-		return "", err
+		return "", fmt.Errorf("upload direct: %w", err)
 	}
-	b.rememberMedia(fileName, data, out.FileInfo, out.TTL)
+	if out.FileInfo == "" {
+		return "", fmt.Errorf("upload direct returned empty file_info")
+	}
+	b.rememberMedia(scene, fileType, fileName, data, out.FileInfo, out.TTL)
 	return out.FileInfo, nil
 }
 
@@ -212,7 +247,7 @@ func (b *Bot) uploadChunked(ctx context.Context, scene Scene, target, fileName s
 	if out.FileInfo == "" {
 		return "", fmt.Errorf("upload merge returned empty file_info")
 	}
-	b.rememberMedia(fileName, data, out.FileInfo, out.TTL)
+	b.rememberMedia(scene, fileType, fileName, data, out.FileInfo, out.TTL)
 	return out.FileInfo, nil
 }
 
@@ -256,33 +291,56 @@ func uploadPartFinishPath(scene Scene, target string) string {
 
 // mediaKey identifies an uploaded blob so repeated sends reuse the file_info
 // until its TTL runs out (file_info is time limited by the platform).
-func (b *Bot) rememberMedia(name string, data []byte, fileInfo string, ttl int) {
+//
+// 必须把 scene 与 fileType 都放进 key：官方文档明确用 /v2/groups 上传的
+// file_info 只能发群聊、用 /v2/users 上传的只能发单聊，跨场景复用会被平台拒绝；
+// 同一份字节按图片/文件等不同类型上传得到的 file_info 也不应混用。
+func mediaCacheKey(scene Scene, fileType int, name string, data []byte) string {
+	h := md5.Sum(data)
+	return fmt.Sprintf("%s\x00%d\x00%s\x00%x", scene, fileType, name, h)
+}
+
+func (b *Bot) rememberMedia(scene Scene, fileType int, name string, data []byte, fileInfo string, ttl int) {
 	if fileInfo == "" {
 		return
 	}
 	if ttl <= 0 {
 		ttl = 3600
 	}
-	h := md5.Sum(data)
+	key := mediaCacheKey(scene, fileType, name, data)
+	now := time.Now()
 	b.mediaMu.Lock()
 	defer b.mediaMu.Unlock()
-	if len(b.media) > 256 {
-		now := time.Now()
+	if len(b.media) >= 256 {
 		for k, v := range b.media {
 			if now.After(v.Expire) {
 				delete(b.media, k)
 			}
 		}
+		// 仍然超过上限时淘汰最早过期的条目，避免缓存无限增长。
+		for len(b.media) >= 256 {
+			var oldestKey string
+			var oldestExpire time.Time
+			for k, v := range b.media {
+				if oldestKey == "" || v.Expire.Before(oldestExpire) {
+					oldestKey, oldestExpire = k, v.Expire
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(b.media, oldestKey)
+		}
 	}
-	b.media[name+"\x00"+hex.EncodeToString(h[:])] = mediaEntry{FileInfo: fileInfo, Expire: time.Now().Add(time.Duration(ttl) * time.Second)}
+	b.media[key] = mediaEntry{FileInfo: fileInfo, Expire: now.Add(time.Duration(ttl) * time.Second)}
 }
 
-// cachedMedia returns a still-valid file_info for the same bytes.
-func (b *Bot) cachedMedia(name string, data []byte) (string, bool) {
-	h := md5.Sum(data)
+// cachedMedia returns a still-valid file_info for the same scene/type/name/bytes.
+func (b *Bot) cachedMedia(scene Scene, fileType int, name string, data []byte) (string, bool) {
+	key := mediaCacheKey(scene, fileType, name, data)
 	b.mediaMu.RLock()
 	defer b.mediaMu.RUnlock()
-	v, ok := b.media[name+"\x00"+hex.EncodeToString(h[:])]
+	v, ok := b.media[key]
 	if !ok || time.Now().After(v.Expire) {
 		return "", false
 	}
