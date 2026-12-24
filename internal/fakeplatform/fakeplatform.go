@@ -53,6 +53,9 @@ type Platform struct {
 	Parts map[string][]int
 	// BlockParts is how many chunks prepare advertises.
 	BlockParts int
+	// OneBasedParts makes upload_prepare return part indexes starting at 1,
+	// matching the real platform observed in live tests (docs claim 0-based).
+	OneBasedParts bool
 
 	// DenyProactive 让 bot_state 返回 allow_proactive_msg=false
 	// （模拟群主没给机器人主动消息权限）。
@@ -204,9 +207,13 @@ func (p *Platform) group(w http.ResponseWriter, r *http.Request) {
 		}
 		parts := make([]map[string]interface{}, 0, n)
 		for i := 0; i < n; i++ {
+			idx := i
+			if p.OneBasedParts {
+				idx = i + 1
+			}
 			parts = append(parts, map[string]interface{}{
-				"index":         i,
-				"presigned_url": fmt.Sprintf("http://%s/presigned/%d", r.Host, i),
+				"index":         idx,
+				"presigned_url": fmt.Sprintf("http://%s/presigned/%d", r.Host, idx),
 				"block_size":    strconv.Itoa(block),
 			})
 		}

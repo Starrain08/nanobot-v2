@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -140,29 +141,42 @@ func (b *Bot) uploadChunked(ctx context.Context, scene Scene, target, fileName s
 		return "", fmt.Errorf("upload_prepare returned no parts")
 	}
 
-	blockSize := int64(atoi64Safe(pre.BlockSize))
-	if blockSize <= 0 {
-		blockSize = int64(len(data))/int64(len(pre.Parts)) + 1
+	// 线上实测 upload_prepare 返回的分片 index 可能是 1 起始（单个 7.2MB 文件返回
+	// parts=[{index:1, block_size:<整个文件>}]，与文档“从 0 开始”不一致）。
+	// 不能再用 index*block_size 直接切 data——那样 index=1 时 start 已越过文件末尾，
+	// 分片会被全部跳过，最后合并报 40093006 请求参数错误。
+	// 这里按 index 排序后顺序消费 data：每个分片优先用平台给的 block_size，最后一片
+	// 吃掉剩余字节；回传给 upload_part_finish 的 part_index 仍用平台原始 index。
+	parts := append([]UploadPart(nil), pre.Parts...)
+	sort.SliceStable(parts, func(i, j int) bool { return parts[i].Index < parts[j].Index })
+	fallbackBlock := int64(atoi64Safe(pre.BlockSize))
+	if fallbackBlock <= 0 {
+		fallbackBlock = int64(len(data))/int64(len(parts)) + 1
+	}
+	if fallbackBlock <= 0 {
+		return "", fmt.Errorf("upload_prepare returned invalid block size")
 	}
 
 	client := &http.Client{Timeout: 60 * time.Second}
 	attempts := 3 // upload_config only advises; 3 attempts is a safe default
-	for _, part := range pre.Parts {
-		if part.Index < 0 || blockSize <= 0 {
-			continue // 平台给的分片信息异常，跳过而不是越界 panic
+	offset := int64(0)
+	for i, part := range parts {
+		remaining := int64(len(data)) - offset
+		if remaining <= 0 {
+			break
 		}
-		start := int64(part.Index) * blockSize
-		if start < 0 {
-			continue
+		chunkSize := int64(atoi64Safe(part.BlockSize))
+		if chunkSize <= 0 {
+			chunkSize = fallbackBlock
 		}
-		end := start + blockSize
-		if end > int64(len(data)) {
-			end = int64(len(data))
+		if i == len(parts)-1 || chunkSize > remaining {
+			chunkSize = remaining
 		}
-		if start >= end {
-			continue
+		if chunkSize <= 0 {
+			return "", fmt.Errorf("upload part %d: invalid chunk size", part.Index)
 		}
-		chunk := data[start:end]
+		chunk := data[offset : offset+chunkSize]
+		offset += chunkSize
 		if err := retry(attempts, pre.UploadConfig.RetryDelay, func() error {
 			return putPart(ctx, client, part.PresignedURL, chunk)
 		}); err != nil {
@@ -181,6 +195,9 @@ func (b *Bot) uploadChunked(ctx context.Context, scene Scene, target, fileName s
 			return "", fmt.Errorf("upload_part_finish %d: %w", part.Index, err)
 		}
 	}
+	if offset != int64(len(data)) {
+		return "", fmt.Errorf("upload incomplete: uploaded %d/%d bytes", offset, len(data))
+	}
 
 	body := map[string]interface{}{
 		"file_type":    fileType,
@@ -190,7 +207,7 @@ func (b *Bot) uploadChunked(ctx context.Context, scene Scene, target, fileName s
 	}
 	var out FileUploadResponse
 	if err := b.api.Do(ctx, "POST", filesPath(scene, target), body, &out); err != nil {
-		return "", err
+		return "", fmt.Errorf("upload merge: %w", err)
 	}
 	if out.FileInfo == "" {
 		return "", fmt.Errorf("upload merge returned empty file_info")

@@ -91,7 +91,7 @@ go run ./cmd/nanobot -config bots.yaml          # 多机器人 / Webhook
 | 全量消息开关 | ✅ | `GROUP_MSG_RECEIVE`/`GROUP_MSG_REJECT` 事件 + `GROUP_MESSAGE_CREATE` 到达，`nb.Bot.RecvAll(gid)` 查询 |
 | 用户头像 | ✅ | 事件 `author.avatar` / `mentions[].avatar` 自动缓存；缺失时按 `thirdqq.qlogo.cn/qqapp/{appid}/{openid}/{size}` 拼接，`nb.Bot.AvatarOf(uid)`；OneBot 动作 `get_user_avatar` |
 | 文本 / @ / 表情 | ✅ | `<@openid>`、`<qqbot-at-everyone />`、`<emoji:id>` |
-| 图片/语音/视频/文件 | ✅ | 三条路径：URL 转存、≤5MB base64 直传、>5MB 四步分片上传；结果按 TTL 缓存 |
+| 图片/语音/视频/文件 | ✅ | 三条路径：URL 转存、≤5MB base64 直传、>5MB 四步分片上传；结果按 TTL 缓存。实测 upload_prepare 的 part index 可能是 1 起始（与文档 0 起始不一致），已按 index 排序并顺序消费数据分片；语音 silk 需 QQ/微信兼容头（`\x02#!SILK_V3`，普通 `#!SILK_V3` 会被拒 40034002） |
 | Markdown / 键盘 | ✅ | `nb.MarkdownSegment` / `nb.MarkdownSegmentVerify` / `nb.KeyboardSegment`；群/单聊走 `msg_type=2`，频道走独立字段（无 `msg_type`） |
 | 素材库配额管理 | ✅ | 主动水位清理（85%→70%）+ 撞 `40035007` 强制清理（→60%）重试 + `/素材用量` 观测 |
 | Markdown 内嵌图片 | ✅ | `nb.MarkdownImage("说明", url, 800, 600)` / `Bot.MarkdownImageFromBytes(...)`；公网 URL 由平台转存，本地图片上传换 `qqbot-media://` 引用后内嵌，**文字与图片同一条消息**；**不支持 base64 / data URI** |

@@ -282,3 +282,89 @@ func TestStreamChunks(t *testing.T) {
 func zeroReq(action string, params map[string]interface{}) zero.APIRequest {
 	return zero.APIRequest{Action: action, Params: zero.Params(params)}
 }
+
+// 线上实测 upload_prepare 的 index 是 1 起始：单分片 index=1、block_size=整个文件。
+// 旧代码用 index*block_size 切 data 会跳过全部分片，合并时平台报 40093006。
+func TestChunkedUploadSingleOneBasedPart(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	fp.BlockParts = 1
+	fp.OneBasedParts = true
+	b := newBot(t, fp)
+
+	data := make([]byte, 6<<20)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	fi, err := b.UploadBytes(context.Background(), nb.SceneGroup, "G_ONE_PART", "big.png", data, 1)
+	if err != nil {
+		t.Fatalf("UploadBytes: %v", err)
+	}
+	if fi != "FILE_INFO_CHUNKED" {
+		t.Fatalf("file_info = %q", fi)
+	}
+	var puts, finishes int
+	var finishIndexes []int
+	for _, r := range fp.Requests() {
+		switch {
+		case r.Method == "PUT" && strings.Contains(r.Path, "/presigned/"):
+			puts++
+		case strings.HasSuffix(r.Path, "/upload_part_finish"):
+			finishes++
+			var body struct {
+				PartIndex int    `json:"part_index"`
+				BlockSize string `json:"block_size"`
+			}
+			_ = json.Unmarshal(r.Body, &body)
+			finishIndexes = append(finishIndexes, body.PartIndex)
+			if body.BlockSize != "6291456" {
+				t.Fatalf("finish block_size = %q, want 6291456", body.BlockSize)
+			}
+		}
+	}
+	if puts != 1 || finishes != 1 {
+		t.Fatalf("one-based single part: puts=%d finishes=%d, want 1/1", puts, finishes)
+	}
+	if len(finishIndexes) != 1 || finishIndexes[0] != 1 {
+		t.Fatalf("finish part_index = %v, want [1] (server index preserved)", finishIndexes)
+	}
+}
+
+// 多分片 1 起始（1..3）也必须每片都上传、按原始 index 回报并成功合并。
+func TestChunkedUploadMultipleOneBasedParts(t *testing.T) {
+	fp := fakeplatform.New()
+	defer fp.Close()
+	fp.BlockParts = 3
+	fp.OneBasedParts = true
+	b := newBot(t, fp)
+
+	data := make([]byte, 6<<20)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	if _, err := b.UploadBytes(context.Background(), nb.SceneGroup, "G_THREE_PARTS", "big.bin", data, 4); err != nil {
+		t.Fatalf("UploadBytes: %v", err)
+	}
+	var puts, finishes int
+	var indexes []int
+	for _, r := range fp.Requests() {
+		switch {
+		case r.Method == "PUT" && strings.Contains(r.Path, "/presigned/"):
+			puts++
+		case strings.HasSuffix(r.Path, "/upload_part_finish"):
+			finishes++
+			var body struct {
+				PartIndex int `json:"part_index"`
+			}
+			_ = json.Unmarshal(r.Body, &body)
+			indexes = append(indexes, body.PartIndex)
+		}
+	}
+	if puts != 3 || finishes != 3 {
+		t.Fatalf("puts=%d finishes=%d, want 3/3", puts, finishes)
+	}
+	want := []int{1, 2, 3}
+	if len(indexes) != 3 || indexes[0] != want[0] || indexes[1] != want[1] || indexes[2] != want[2] {
+		t.Fatalf("finish indexes = %v, want %v", indexes, want)
+	}
+}
