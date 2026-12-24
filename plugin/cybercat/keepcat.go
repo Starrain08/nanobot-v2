@@ -71,8 +71,9 @@ func init() {
 			case userInfo.Food == 0 || userInfo.Food < food:
 				ctx.SendChain(message.Reply(id), message.Text("铲屎官你已经没有足够的猫粮了"))
 				return
-			// 如果猫粮太多就只吃一点，除非太饿了
-			case food > 5 && (rand.Intn(10) < 8 || userInfo.Satiety < 30):
+			// 如果猫粮太多就只吃一点，除非太饿了（饱食度低于 30 时不封顶，
+			// 按用户指定的斤数吃；其余情况 80% 只吃 5 斤）。
+			case food > 5 && userInfo.Satiety >= 30 && rand.Intn(10) < 8:
 				food = 5
 				stauts = "食物实在太多了!"
 			case food < 0.5:
@@ -378,7 +379,13 @@ func (inf *catInfo) settleOfWork(gid string) (int, bool) {
 	inf.Satiety += getFood * 100 / math.Max(1, inf.Weight)
 	inf.Mood += mood
 	inf.Work = time.Now().Unix() * 10
-	inf.LastTime = time.Unix(inf.LastTime, 0).Add(time.Duration(workTime) * time.Hour).Unix()
+	if inf.LastTime > 0 {
+		inf.LastTime = time.Unix(inf.LastTime, 0).Add(time.Duration(workTime) * time.Hour).Unix()
+	} else {
+		// 新猫 LastTime 可能还是 0：若按 time.Unix(0,0)+工时 计算，会落到 1970 年，
+		// 下一次喂猫/状态结算时把饿死时间算成几十年，猫会直接死亡。
+		inf.LastTime = time.Now().Unix()
+	}
 	if catdata.insert(gid, inf) != nil {
 		return 0, true
 	}

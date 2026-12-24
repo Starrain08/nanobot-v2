@@ -55,10 +55,6 @@ func init() {
 		/*******************************************************/
 		userInfo.User = ctx.Event.UserID
 		typeOfcat := ctx.State["regex_matched"].([]string)[1]
-		if wallet.GetWalletOf(ctx.Event.UserID) < 100 {
-			ctx.SendChain(message.Reply(id), message.Text("一只喵喵官方售价100哦;\n你身上没有足够的钱,快去赚钱吧~"))
-			return
-		}
 		if userInfo.LastTime != 0 && typeOfcat == "猫" {
 			ctx.SendChain(message.Reply(id), message.Text("抱歉,一天只能去猫店一次"))
 			return
@@ -79,6 +75,11 @@ func init() {
 		/*******************************************************/
 		messageText := make(message.Message, 0, 3)
 		messageText = append(messageText, message.Reply(id))
+		// 保持上游原版逻辑：进入猫店/开始选购流程即消耗当天的选购次数。
+		if wallet.GetWalletOf(ctx.Event.UserID) < 100 {
+			ctx.SendChain(message.Reply(id), message.Text("一只喵喵官方售价100哦;\n你身上没有足够的钱,快去赚钱吧~"))
+			return
+		}
 		money := 100
 		if rand.Intn(10) == 5 {
 			money = rand.Intn(50) + 50
@@ -185,7 +186,8 @@ func init() {
 					return
 				default:
 					id = c.Event.MessageID
-					userInfo.Name = strings.ReplaceAll(c.Event.Message.String(), "叫", "")
+					// 只去掉开头的“叫”字；名字中间带“叫”不应被一并删掉。
+					userInfo.Name = strings.TrimSpace(strings.TrimPrefix(c.Event.Message.String(), "叫"))
 					if userInfo.Name == "" || len(userInfo.Name) > 15 {
 						over.Reset(90 * time.Second)
 						ctx.SendChain(message.Reply(id), message.Text("请输入正确的猫名"))

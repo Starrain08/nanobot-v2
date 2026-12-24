@@ -890,6 +890,9 @@ func (b *Bot) attachmentSegments(list []Attachment) []message.Segment {
 		switch {
 		case strings.HasPrefix(a.ContentType, "image/"):
 			seg := message.Image(a.URL)
+			// ZeroBot 的 HasPicture/MustProvidePicture 读取的是 image 段的 url 字段，
+			// 而 message.Image(url) 只写了 file 字段；补上 url 才能让上游插件正常识别图片。
+			seg.Data["url"] = a.URL
 			if a.Filename != "" {
 				seg.Data["file_name"] = a.Filename
 			}

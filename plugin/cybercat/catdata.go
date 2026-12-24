@@ -539,15 +539,23 @@ func (sql *catdb) delcat(gid, uid string) error {
 	return sql.db.Insert(gid, &newInfo)
 }
 
-func (sql *catdb) getGroupdata(gid string) (list []catInfo, err error) {
-	sql.RLock()
-	defer sql.RUnlock()
+func (c *catdb) getGroupdata(gid string) (list []catInfo, err error) {
+	c.Lock()
+	defer c.Unlock()
+	// 该群可能还从未有过猫/从未建过表，直接 SELECT 会报 no such table，
+	// 排行榜在空群会变成 [ERROR] 而不是“没有人养猫哦”。
+	if err = c.db.Create(gid, &catInfo{}); err != nil {
+		return
+	}
 	info := catInfo{}
-	err = sql.db.FindFor(gid, &info, "order by Weight DESC", func() error {
+	err = c.db.FindFor(gid, &info, "order by Weight DESC", func() error {
 		if info.Name != "" {
 			list = append(list, info)
 		}
 		return nil
 	})
+	if errors.Is(err, sql.ErrNullResult) {
+		err = nil
+	}
 	return
 }

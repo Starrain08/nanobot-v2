@@ -60,21 +60,26 @@ func init() {
 		defer cancel()
 		approve := false
 		over := time.NewTimer(60 * time.Second)
+		defer over.Stop()
 		for {
 			select {
 			case <-over.C:
 				ctx.SendChain(message.Reply(id), message.Text("对方没回应,PK取消"))
 				return
 			case c := <-recv:
-				over.Stop()
+				// 只有真正命中的应答才结束等待；被邀请方发“取消”或发起方发“去吧猫猫”
+				// 等无效回应不能把 60 秒超时计时器停掉，否则会永久卡住。
 				switch {
 				case c.Event.Message.String() == "拒绝" && c.Event.UserID == duelInfo.User:
+					over.Stop()
 					ctx.SendChain(message.Reply(id), message.Text("对方拒绝了你的PK"))
 					return
 				case c.Event.Message.String() == "取消" && c.Event.UserID == userInfo.User:
+					over.Stop()
 					ctx.SendChain(message.Reply(id), message.Text("你取消了PK"))
 					return
 				case c.Event.Message.String() == "去吧猫猫" && c.Event.UserID == duelInfo.User:
+					over.Stop()
 					approve = true
 				}
 			}
@@ -155,10 +160,13 @@ func init() {
 			messageText = append(messageText, message.Text("\n"), message.At(loser.User),
 				message.Text("\n", loser.Name, "在PK中受伤了\n在医疗中心治愈过程中体重降低至", strconv.FormatFloat(loser.Weight, 'f', 2, 64)))
 		}
-		userInfo.ArenaTime = time.Now().Unix()
+		// 注意 winer/loser 是值拷贝：必须更新 winer/loser 自己的 ArenaTime，
+		// 改原 userInfo/duelInfo 不会写回胜者/败者的记录，PK 冷却会失效。
+		nowArena := time.Now().Unix()
+		winer.ArenaTime = nowArena
+		loser.ArenaTime = nowArena
 		err = catdata.insert(gidStr, &winer)
 		if err == nil {
-			duelInfo.ArenaTime = time.Now().Unix()
 			err = catdata.insert(gidStr, &loser)
 		}
 		if err != nil {
@@ -253,12 +261,13 @@ func init() {
 	R2 > R1,R2赢
 */
 func pkweight(player1, player2 catInfo) (winer, loser catInfo) {
+	// 与上方注释/算例保持一致：心情、饱食度差值项均除以 100 再乘 0.4。
 	weightOfplayer1 := (player1.Weight-50)*0.05 +
-		float64((player1.Mood-player2.Mood)*(player1.Mood-50))*0.4 +
-		(player1.Satiety-player2.Satiety)*(player1.Satiety-50)*0.4
+		float64((player1.Mood-player2.Mood)*(player1.Mood-50))/100*0.4 +
+		(player1.Satiety-player2.Satiety)*(player1.Satiety-50)/100*0.4
 	weightOfplayer2 := (player2.Weight-50)*0.05 +
-		float64((player2.Mood-player1.Mood)*(player2.Mood-50))*0.4 +
-		(player2.Satiety-player1.Satiety)*(player2.Satiety-50)*0.4
+		float64((player2.Mood-player1.Mood)*(player2.Mood-50))/100*0.4 +
+		(player2.Satiety-player1.Satiety)*(player2.Satiety-50)/100*0.4
 	if weightOfplayer1 > weightOfplayer2 {
 		return player1, player2
 	}
