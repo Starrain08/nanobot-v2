@@ -75,10 +75,17 @@ func (h *catHarness) say(t *testing.T, group, user, text string) string {
 	var out strings.Builder
 	collect := func(r fakeplatform.Request) {
 		var body struct {
-			Content string `json:"content"`
+			Content  string `json:"content"`
+			Markdown struct {
+				Content string `json:"content"`
+			} `json:"markdown"`
 		}
 		_ = json.Unmarshal(r.Body, &body)
-		out.WriteString(body.Content)
+		if body.Content != "" {
+			out.WriteString(body.Content)
+		} else {
+			out.WriteString(body.Markdown.Content)
+		}
 	}
 	select {
 	case r := <-h.fp.Sent:

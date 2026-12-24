@@ -5,7 +5,12 @@ package cybercat_test
 // FloatTech/sqlite on first use, exactly like it does under ZeroBot-Plugin.
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,5 +129,58 @@ func TestCatMarkdownInlineImage(t *testing.T) {
 		t.Logf("markdown=%q", body.Markdown.Content)
 	case <-time.After(45 * time.Second):
 		t.Fatal("吸猫没有回复")
+	}
+}
+
+// 喂猫/猫猫状态的图文必须混在同一条 markdown 消息里发送，不能拆成文字一条、图片一条。
+func TestCatStatusMarkdownInlineImage(t *testing.T) {
+	h := newCatHarness(t)
+	groupOID, userOID := "G_MD", "U_MD"
+	_ = h.say(t, groupOID, userOID, "猫猫状态")
+	gid := h.bot.IDs().IID("group", groupOID)
+	uid := h.bot.IDs().IID("member", userOID)
+	insertCat(t, fmt.Sprintf("group%d", gid), fmt.Sprint(uid), "橘座")
+	// 写一张真实的 PNG 到猫图缓存位置，避免测试依赖外网。
+	cacheDir := filepath.Join("data", "cybercat", "cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, G: 200, A: 255})
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, fmt.Sprintf("%d_%d.png", uid, gid)), b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	h.n++
+	if err := h.bot.Feed(fakeplatform.EventAs(groupOID, userOID, "member", "猫猫状态", fmt.Sprintf("MSG_MD%d", h.n))); err != nil {
+		t.Fatal(err)
+	}
+	var first map[string]interface{}
+	select {
+	case r := <-h.fp.Sent:
+		_ = json.Unmarshal(r.Body, &first)
+	case <-time.After(5 * time.Second):
+		t.Fatal("猫猫状态没有回复")
+	}
+	md, _ := first["markdown"].(map[string]interface{})
+	if md == nil {
+		t.Fatalf("图文应当走 markdown 单条消息，实际 msg_type=%v content=%v", first["msg_type"], first["content"])
+	}
+	content, _ := md["content"].(string)
+	if !strings.Contains(content, "橘座") || !strings.Contains(content, "品种:") {
+		t.Fatalf("markdown 里缺猫猫信息: %q", content)
+	}
+	if !strings.Contains(content, "![") || !strings.Contains(content, "qqbot-media://") {
+		t.Fatalf("markdown 里没有内嵌图片引用: %q", content)
+	}
+	// 不应再拆出第二条图片消息。
+	select {
+	case r := <-h.fp.Sent:
+		t.Fatalf("图文已经合并，却仍收到第二条消息: %s", string(r.Body))
+	case <-time.After(400 * time.Millisecond):
 	}
 }

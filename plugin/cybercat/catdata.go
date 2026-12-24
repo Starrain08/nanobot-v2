@@ -3,6 +3,7 @@ package cybercat
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -267,26 +268,25 @@ func remoteImage(url string) (string, bool) {
 	return "base64://" + base64.StdEncoding.EncodeToString(data), true
 }
 
-// avatar 返回 (可直接发送的图片, 图片是否可用)。
+// avatarData 返回猫猫图片的本地缓存路径和字节数据。
 //
 // 分工: 猫娘只看用户上传的图(本地缓存); 其它品种用购买时按品种取到的
 // API 图(库里的 Picurl), 缓存丢了会自动重新下载。
-// 图片不可用时返回 false, 由调用方只发文字, 不让一张图拖垮整条消息。
-func (c *catInfo) avatar(gid int64) (string, bool) {
+func (c *catInfo) avatarData(gid int64) (string, []byte, bool) {
 	// 1. 本地缓存
 	if f, data, ok := findAvatarCache(c.User, gid); ok {
-		return imageSegment(f, data), true
+		return f, data, true
 	}
 	// 猫娘的图只能来自用户上传。链接已失效又没缓存时不要再等网络,
 	// 否则每条状态指令都要卡几秒, 用户同样会觉得"没反应"。
 	if c.Type == "猫娘" && isQQTempImage(c.Picurl) {
-		return "", false
+		return "", nil, false
 	}
 	// 2. 库里记录的图片(普通猫 = 购买时按品种取到的 API 图)
 	if c.Picurl != "" && !isQQTempImage(c.Picurl) {
 		if f, err := downloadToCache(c.Picurl, c.User, gid); err == nil {
 			if data, err := os.ReadFile(f); err == nil {
-				return imageSegment(f, data), true
+				return f, data, true
 			}
 		} else {
 			fmt.Println("[cybercat] 下载 Picurl 失败:", err)
@@ -297,11 +297,49 @@ func (c *catInfo) avatar(gid int64) (string, bool) {
 	if u, err := getPicByType(c.Type); err == nil && u != "" {
 		if f, err := downloadToCache(u, c.User, gid); err == nil {
 			if data, err := os.ReadFile(f); err == nil {
-				return imageSegment(f, data), true
+				return f, data, true
 			}
 		} else {
 			fmt.Println("[cybercat] 下载品种猫图失败:", err)
 		}
+	}
+	return "", nil, false
+}
+
+// avatar 返回 (可直接发送的图片, 图片是否可用)。
+//
+// 图片不可用时返回 false, 由调用方只发文字, 不让一张图拖垮整条消息。
+func (c *catInfo) avatar(gid int64) (string, bool) {
+	f, data, ok := c.avatarData(gid)
+	if !ok {
+		return "", false
+	}
+	return imageSegment(f, data), true
+}
+
+// markdownImage 把猫猫图片上传素材库并返回可内嵌 Markdown 的 qqbot-media 引用。
+// 这样喂猫/状态/购买预览可以把文字和图片放进同一条消息，不再被基座拆成两条。
+// 上传失败时退回公网 Picurl（普通猫）；仍失败返回 false，由调用方用原生图片兜底。
+func (c *catInfo) markdownImage(ctx *zero.Ctx, alt string) (string, bool) {
+	f, data, ok := c.avatarData(ctx.Event.GroupID)
+	if ok && len(data) > 0 {
+		if bot, ok := nb.BotOf(ctx.Event.SelfID); ok {
+			ext := filepath.Ext(f)
+			if ext == "" {
+				ext = ".jpg"
+			}
+			uctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ref, err := bot.ResolveMediaImage(uctx, "cybercat"+ext, data)
+			cancel()
+			if err == nil {
+				return nb.MarkdownImage(alt, ref, 0, 0), true
+			}
+			fmt.Println("[cybercat] 上传猫图素材失败:", err)
+		}
+	}
+	// 普通猫的 Picurl 是公网图，平台会自行转存；猫娘上传的 QQ 临时图不能用。
+	if c.Picurl != "" && strings.HasPrefix(c.Picurl, "http") && !isQQTempImage(c.Picurl) {
+		return nb.MarkdownImage(alt, c.Picurl, 0, 0), true
 	}
 	return "", false
 }

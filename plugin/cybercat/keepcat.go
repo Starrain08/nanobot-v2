@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/FloatTech/AnimeAPI/wallet"
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	zbmath "github.com/FloatTech/floatbox/math"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
@@ -48,7 +49,7 @@ func init() {
 			stauts = "从工作回来休息中\n	为你赚了" + strconv.Itoa(money)
 		}
 		now := time.Now().Hour()
-		if !cmd && ((now < 6 || (now > 8 && now < 11) || (now > 14 && now < 17) || now > 21) && (userInfo.Satiety > 50 || rand.Intn(3) == 1)) {
+		if !cmd && ((now < 6 || (now >= 9 && now < 11) || (now >= 14 && now < 17) || now >= 21) && (userInfo.Satiety > 50 || rand.Intn(3) == 1)) {
 			if userInfo.Satiety > 50 {
 				ctx.SendChain(message.Text("猫猫拍了拍饱饱的肚子表示并不饿呢"))
 				return
@@ -168,23 +169,29 @@ func init() {
 		if !cmd && userInfo.Satiety < 80 {
 			stauts = "完全没有饱"
 		}
-		tail := message.Text("品种: "+userInfo.Type,
-			"\n饱食度: ", strconv.FormatFloat(userInfo.Satiety, 'f', 0, 64),
-			"\n心情: ", userInfo.Mood,
-			"\n体重: ", strconv.FormatFloat(userInfo.Weight, 'f', 2, 64),
-			"\n状态:", stauts,
-			"\n\n你的剩余猫粮(斤): ", strconv.FormatFloat(userInfo.Food, 'f', 2, 64))
-		msg := message.Message{message.Reply(id), message.Text(userInfo.Name, "当前信息如下:\n")}
+		// 图文一体：优先把猫图上传成 qqbot-media 素材，再和文字放进同一条 markdown。
+		// 否则基座会把 Text+Image 拆成两条消息（用户看到文字一条、图片一条）。
+		plain := userInfo.Name + "当前信息如下:\n" +
+			"品种: " + userInfo.Type +
+			"\n饱食度: " + strconv.FormatFloat(userInfo.Satiety, 'f', 0, 64) +
+			"\n心情: " + strconv.Itoa(userInfo.Mood) +
+			"\n体重: " + strconv.FormatFloat(userInfo.Weight, 'f', 2, 64) +
+			"\n状态:" + stauts +
+			"\n\n你的剩余猫粮(斤): " + strconv.FormatFloat(userInfo.Food, 'f', 2, 64)
+		if userInfo.Type == "猫娘" && !hasAvatar {
+			plain += "\n\n(图片已失效, 请重新发送“上传猫猫照片”换一张)"
+		}
+		if imgMD, ok := userInfo.markdownImage(ctx, userInfo.Name+"的猫猫"); ok {
+			ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain+"\n\n"+imgMD))
+			return
+		}
 		if hasAvatar {
-			msg = append(msg, message.Image(avatarResult))
-		} else if userInfo.Type == "猫娘" {
-			msg = append(msg, message.Text("(图片已失效, 请重新发送“上传猫猫照片”换一张)\n"))
+			// 素材库不可用时退回原生图片；文字单独一条，避免部分失败导致重复文字。
+			ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain))
+			ctx.SendChain(message.Image(avatarResult))
+			return
 		}
-		msg = append(msg, tail)
-		if ctx.Send(msg).ID() == 0 && hasAvatar {
-			// 图片发不出去时客户端会把整条消息一起丢掉, 这里退化成纯文字再发一次
-			ctx.SendChain(message.Reply(id), message.Text(userInfo.Name, "当前信息如下:\n"), tail)
-		}
+		ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain))
 	})
 	engine.OnRegex(`^猫猫打工(([1-9])小时)?$`, zero.OnlyGroup, getdb).SetBlock(true).Limit(limitByUser, rateLimited).Handle(func(ctx *zero.Ctx) {
 		id := ctx.Event.MessageID

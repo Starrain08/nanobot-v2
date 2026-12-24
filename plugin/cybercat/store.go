@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/FloatTech/AnimeAPI/wallet"
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	"github.com/FloatTech/floatbox/process"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
@@ -54,6 +55,10 @@ func init() {
 		/*******************************************************/
 		userInfo.User = ctx.Event.UserID
 		typeOfcat := ctx.State["regex_matched"].([]string)[1]
+		if wallet.GetWalletOf(ctx.Event.UserID) < 100 {
+			ctx.SendChain(message.Reply(id), message.Text("一只喵喵官方售价100哦;\n你身上没有足够的钱,快去赚钱吧~"))
+			return
+		}
 		if userInfo.LastTime != 0 && typeOfcat == "猫" {
 			ctx.SendChain(message.Reply(id), message.Text("抱歉,一天只能去猫店一次"))
 			return
@@ -72,10 +77,6 @@ func init() {
 			return
 		}
 		/*******************************************************/
-		if wallet.GetWalletOf(ctx.Event.UserID) < 100 {
-			ctx.SendChain(message.Reply(id), message.Text("一只喵喵官方售价100哦;\n你身上没有足够的钱,快去赚钱吧~"))
-			return
-		}
 		messageText := make(message.Message, 0, 3)
 		messageText = append(messageText, message.Reply(id))
 		money := 100
@@ -152,19 +153,20 @@ func init() {
 				fmt.Println("[cybercat] 购买时下载猫图失败:", err)
 			}
 		}
-		tail := message.Text("品种: ", typeOfcat,
-			"\n当前饱食度: ", strconv.FormatFloat(satiety, 'f', 0, 64),
-			"\n当前心情: ", mood,
-			"\n当前体重: ", strconv.FormatFloat(weight, 'f', 2, 64),
-			"\n\n你想要买这只猫猫,\n请发送“叫xxx”为它取个名字吧~\n(发送“否”取消购买)")
-		messageText = message.Message{message.Reply(id), message.Text("经过询问后得知它当前的信息为:\n")}
-		if hasPic {
-			messageText = append(messageText, picSeg)
-		}
-		messageText = append(messageText, tail)
-		if ctx.Send(messageText).ID() == 0 && hasPic {
-			// 带图发不出去时退化成纯文字, 不能让整条消息消失
-			ctx.SendChain(message.Reply(id), message.Text("经过询问后得知它当前的信息为:\n"), tail)
+		plain := "经过询问后得知它当前的信息为:\n" +
+			"品种: " + typeOfcat +
+			"\n当前饱食度: " + strconv.FormatFloat(satiety, 'f', 0, 64) +
+			"\n当前心情: " + strconv.Itoa(mood) +
+			"\n当前体重: " + strconv.FormatFloat(weight, 'f', 2, 64) +
+			"\n\n你想要买这只猫猫,\n请发送“叫xxx”为它取个名字吧~\n(发送“否”取消购买)"
+		preview := &catInfo{User: userInfo.User, Type: typeOfcat, Picurl: picurl}
+		if imgMD, ok := preview.markdownImage(ctx, typeOfcat+"猫猫"); ok {
+			ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain+"\n\n"+imgMD))
+		} else {
+			ctx.SendChain(message.Reply(id), nb.MarkdownSegment(plain))
+			if hasPic {
+				ctx.SendChain(message.Image(picSeg.Data["file"]))
+			}
 		}
 		recv, cancel := zero.NewFutureEvent("message", 999, false, zero.OnlyGroup, zero.RegexRule("^(叫.*|否)$"), zero.CheckGroup(ctx.Event.GroupID), zero.CheckUser(userInfo.User)).Repeat()
 		defer cancel()
@@ -251,12 +253,13 @@ func init() {
 			ctx.SendChain(message.Text("[ERROR]:", err))
 			return
 		}
-		if userInfo.Food > 50 {
+		if userInfo.Food >= 50 || userInfo.Food+5*mun > 50 {
 			ctx.SendChain(message.Reply(id), message.Text("你家的猫粮已经装满仓库(上限50斤)了!"))
 			return
 		}
 		/*******************************************************/
-		if wallet.GetWalletOf(ctx.Event.UserID) < 10*int(mun) {
+		minCost := 5 * int(mun) // 活动最低价 5 元/袋；先做最低余额粗检
+		if wallet.GetWalletOf(ctx.Event.UserID) < minCost {
 			ctx.SendChain(message.Reply(id), message.Text("一袋猫粮官方售价10哦;\n你身上没有足够的钱,快去赚钱吧~"))
 			return
 		}
@@ -269,9 +272,13 @@ func init() {
 			messageText = append(messageText, message.Text("你前往的喵喵店时发现正好有活动,\n一袋猫粮现在只需要", foodmoney, ";\n"))
 		}
 		foodmoney *= int(mun)
+		if wallet.GetWalletOf(ctx.Event.UserID) < foodmoney {
+			ctx.SendChain(message.Reply(id), message.Text("一袋猫粮官方售价10哦;\n你身上没有足够的钱,快去赚钱吧~"))
+			return
+		}
 		userInfo.Food += 5 * mun
-		if wallet.InsertWalletOf(ctx.Event.UserID, -foodmoney) != nil {
-			ctx.SendChain(message.Text("[ERROR]:", err))
+		if werr := wallet.InsertWalletOf(ctx.Event.UserID, -foodmoney); werr != nil {
+			ctx.SendChain(message.Text("[ERROR]:", werr))
 			return
 		}
 		if err = catdata.insert(gidStr, &userInfo); err != nil {

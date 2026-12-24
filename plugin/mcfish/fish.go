@@ -2,12 +2,15 @@
 package mcfish
 
 import (
+	"context"
+	"fmt"
 	"math/rand"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/FloatTech/AnimeAPI/wallet"
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	"github.com/FloatTech/zbputils/ctxext"
 	"github.com/sirupsen/logrus"
 	zero "github.com/wdvxdr1123/ZeroBot"
@@ -354,17 +357,35 @@ func init() {
 				thingName = name
 				numberOfFish = number
 			}
+			plain := fmt.Sprintf("恭喜你钓到了%d%s\n%s", numberOfFish, thingName, msg)
+			at := nb.MarkdownAt(ctx, uid)
+			mdBody := plain
+			if at != "" {
+				mdBody = at + "\n" + plain
+			}
 			if picName != "" {
 				pic, err := loadMcFishData(picName + ".png")
 				if err != nil {
 					logrus.Warnln("[mcfish]error:", err)
-					ctx.SendChain(message.At(uid), message.Text("恭喜你钓到了", numberOfFish, thingName, "\n", msg))
+					ctx.SendChain(nb.MarkdownSegment(mdBody))
 					return
+				}
+				// 图文混排：原逻辑文字和图片一起发；官方接口只能通过 markdown
+				// 内嵌 qqbot-media:// 引用实现同一条消息，上传失败才退回原拆分发送。
+				if b, ok := nb.BotOf(ctx.Event.SelfID); ok {
+					uctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					ref, uerr := b.ResolveMediaImage(uctx, "mcfish.png", pic)
+					cancel()
+					if uerr == nil {
+						ctx.SendChain(nb.MarkdownSegment(mdBody + "\n\n" + nb.MarkdownImage(thingName, ref, 0, 0)))
+						return
+					}
+					logrus.Warnln("[mcfish] 上传鱼获图片失败，退回原生图片:", uerr)
 				}
 				ctx.SendChain(message.At(uid), message.Text("恭喜你钓到了", numberOfFish, thingName, "\n", msg), message.ImageBytes(pic))
 				return
 			}
-			ctx.SendChain(message.At(uid), message.Text("恭喜你钓到了", numberOfFish, thingName, "\n", msg))
+			ctx.SendChain(nb.MarkdownSegment(mdBody))
 			return
 		}
 		msgInfo := make(message.Message, 0, 3+len(thingNameList))

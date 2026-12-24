@@ -98,7 +98,7 @@ func init() {
 		}
 		if mood {
 			ctx.SendChain(message.Text(loser.Name, "好像并没有心情PK\n", winer.Name, "获得了比赛胜利"))
-			money := 10 + rand.Intn(int(winer.Weight))
+			money := 10 + rand.Intn(int(math.Max(1, winer.Weight)))
 			if wallet.InsertWalletOf(winer.User, money) == nil {
 				ctx.SendChain(message.At(winer.User), message.Text("你家的喵喵为你赢得了", money))
 			}
@@ -144,7 +144,7 @@ func init() {
 			messageText = append(messageText, message.Text("精彩!", strconv.FormatFloat(winer.Weight, 'f', 2, 64), "kg的", winer.Name,
 				"利用了PK地形,让", strconv.FormatFloat(loser.Weight, 'f', 2, 64), "kg的", loser.Name, "认输了"))
 		}
-		money := 10 + rand.Intn(int(winer.Weight))
+		money := 10 + rand.Intn(int(math.Max(1, winer.Weight)))
 		if wallet.InsertWalletOf(winer.User, money) == nil {
 			messageText = append(messageText, message.Text("\n"), message.At(winer.User), message.Text("\n", winer.Name, "为你赢得了", money))
 		} else {
