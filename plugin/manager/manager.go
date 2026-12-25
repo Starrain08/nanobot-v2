@@ -50,8 +50,8 @@ const (
 		"- 测试欢迎语\n" +
 		"- 设置告别辞 参数同设置欢迎语\n" +
 		"- 测试告别辞\n" +
-		"- 开启入群退群消息提示（群主/管理员；也可写 开启入群、退群消息提示）\n" +
-		"- 关闭入群退群消息提示（群主/管理员；也可写 关闭入群、退群消息提示）\n" +
+		"- 开启入群退群提示（群主/管理员）\n" +
+		"- 关闭入群退群提示（群主/管理员）\n" +
 		"Tips: {at}艾特被欢迎者 {nickname}被欢迎者昵称 {avatar}被欢迎者头像（markdown 图片） {uid}被欢迎者ID {gid}当前群ID {groupname}群名\n" +
 		"注：官方 API 没有 QQ 号，{uid}/{gid} 是 openid 映射后的内部 ID；欢迎语以 markdown 发送，@ 与头像才能正常显示"
 )
@@ -84,7 +84,7 @@ func init() { // 插件主体
 		`^在(.{1,2})月(.{1,3}日|每?周.?)的(.{1,3})点(.{1,3})分时(用.+)?提醒大家(.*)`,
 		`^在"(.*)"时(用.+)?提醒大家(.*)`,
 		// 开启入群/退群提示后，欢迎语/告别辞只能靠主动消息发送；开启前先由 guard 检查。
-		`^开启\s*入群[、/]?\s*退群\s*(消息)?提示$`,
+		`^开启入群退群提示$`,
 	)
 
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
@@ -386,7 +386,7 @@ func init() { // 插件主体
 				),
 			)
 		})
-	// 开启/关闭入群、退群消息提示（群管理员/群主；超管也可）
+	// 开启/关闭入群退群提示（群管理员/群主；超管也可）
 	//
 	// 默认开启（保持原有行为）。关闭后仅屏蔽 manager 的入群欢迎/退群告别提示，
 	// 不影响入群验证等其他插件。开启命令依赖主动消息，已由 guard.RequireProactive
@@ -403,20 +403,20 @@ func init() { // 插件主体
 			enable := m[1] == "开启"
 			if enable && !guard.ProactiveAllowed(ctx) {
 				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
-					"当前群未允许机器人主动发消息，入群/退群消息提示需要主动消息权限。\n"+
+					"当前群未允许机器人主动发消息，入群/退群提示需要主动消息权限。\n"+
 						"请群主在机器人资料页 → 设置 中打开「允许主动发送」后再试。"))
 				return
 			}
 			if err := setJoinLeaveNotice(ctx.Event.GroupID, enable); err != nil {
-				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text("设置入群退群消息提示失败："+err.Error()))
+				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text("设置入群退群提示失败："+err.Error()))
 				return
 			}
 			if enable {
 				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
-					"已开启入群退群消息提示。\n新成员入群/成员退群时，将发送本群设置的欢迎语/告别辞（未设置时发送默认提示）。"))
+					"已开启入群退群提示。\n新成员入群/成员退群时，将发送本群设置的欢迎语/告别辞（未设置时发送默认提示）。"))
 			} else {
 				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
-					"已关闭入群退群消息提示。\n本群不再发送入群欢迎语和退群告别提示（不影响入群验证等其他功能）。"))
+					"已关闭入群退群提示。\n本群不再发送入群欢迎语和退群告别提示（不影响入群验证等其他功能）。"))
 			}
 		})
 
@@ -545,9 +545,10 @@ func init() { // 插件主体
 		})
 }
 
-// joinLeaveNoticeRE 匹配开启/关闭入群、退群消息提示指令，兼容是否带顿号/斜杠、
-// 以及“消息”二字可省略的写法。输入应为 textutil.Plain 后的纯文本。
-var joinLeaveNoticeRE = regexp.MustCompile(`^(开启|关闭)\s*入群[、/]?\s*退群\s*(消息)?提示$`)
+// joinLeaveNoticeRE 只匹配两个规范指令：开启入群退群提示 / 关闭入群退群提示。
+// 不提供顿号、斜杠、省略“消息”等别名，避免扩展出额外的指令写法。
+// 输入应为 textutil.Plain 后的纯文本。
+var joinLeaveNoticeRE = regexp.MustCompile(`^(开启|关闭)入群退群提示$`)
 
 func joinLeaveNoticeRule(ctx *zero.Ctx) bool {
 	return joinLeaveNoticeRE.MatchString(strings.TrimSpace(textutil.Plain(ctx)))

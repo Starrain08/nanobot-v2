@@ -183,6 +183,50 @@ type MessageEvent struct {
 	Member           *struct {
 		User *User `json:"user"`
 	} `json:"member"`
+	// Nudge 是官方群聊戳一戳信息（message_type=104 / nudge）。官方仅向机器人
+	// 下发其他群友戳机器人的事件；不保证普通消息不会带空 nudge 对象，解析时按
+	// message_type==104 或有效字段判断。
+	Nudge *NudgeInfo `json:"nudge"`
+}
+
+// NudgeUser 是戳一戳事件的 from/to 用户信息（官方字段可能是 id 或
+// member_openid/user_openid；群成员场景以 member_openid/id 为准）。
+type NudgeUser struct {
+	ID             string `json:"id"`
+	MemberOpenID   string `json:"member_openid"`
+	UserOpenID     string `json:"user_openid"`
+	Username       string `json:"username"`
+	MemberNickname string `json:"member_nickname"`
+	IsYou          *bool  `json:"is_you"`
+	Bot            bool   `json:"bot"`
+}
+
+// OpenID 返回戳一戳用户最可靠的 openid（id 优先，其次 member/user）。
+func (u *NudgeUser) OpenID() string {
+	if u == nil {
+		return ""
+	}
+	for _, s := range []string{u.ID, u.MemberOpenID, u.UserOpenID} {
+		if s = strings.TrimSpace(s); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// NudgeInfo 是官方消息事件里的 nudge 字段（戳一戳）。
+type NudgeInfo struct {
+	From   *NudgeUser `json:"from"`
+	To     *NudgeUser `json:"to"`
+	Action string     `json:"action"`
+}
+
+// Valid 判断 nudge 是否带了有效字段（避免普通消息里的空 nudge:{} 被当成戳一戳）。
+func (n *NudgeInfo) Valid() bool {
+	if n == nil {
+		return false
+	}
+	return n.From != nil || n.To != nil || strings.TrimSpace(n.Action) != ""
 }
 
 // ---------------------------------------------------------------------------

@@ -83,6 +83,13 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 	if !b.decode(p, &ev) {
 		return
 	}
+	// 官方群聊戳一戳以普通群消息事件下发：message_type=104 / nudge。
+	// 只把"其他群友戳机器人"转成 notice/notify/poke；非机器人目标的戳一戳
+	// 直接消费掉，不能落成空正文消息触发 chat 的 @ 回复。
+	if ev.MessageType == 104 || ev.Nudge.Valid() {
+		b.onGroupPoke(p, &ev, atBot)
+		return
+	}
 	if ev.Author == nil {
 		return
 	}
@@ -106,7 +113,6 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 	// 官方 20261117：每消息群内/私聊共用的上限是 5，特定开发者身份下可达 50；
 	// 该身份没有接口可查（真机实测 bot_state 为 admin 时仍被服务端拒在第 6 条），
 	// 所以本地只按官方上界 50 预留序号，真正的 5/50 判定以服务端 40034128 为准。
-	const groupTicketLimit = 50
 	// 群消息发送者的 openid：用于「群 msg_id → 私聊回复」的 user_openid 目标。
 	// 群事件通常没有 user_openid 字段，真机实测 author.id 可直接作为 C2C user_openid。
 	senderOID := ev.Author.UserOpenID
@@ -240,9 +246,101 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 	b.emit(m, p)
 }
 
+// groupTicketLimit 是按平台上界预留的每消息被动回复序号上限（真正 5/50 以平台判定为准）。
+const groupTicketLimit = 50
+
+// onGroupPoke 处理官方群聊戳一戳（message_type=104 / nudge）。
+//
+// 只接受"其他群友戳机器人"：
+//   - 目标必须是机器人：to.is_you == true；GROUP_AT_MESSAGE_CREATE 下若平台未带
+//     is_you，则按该事件类型只会因机器人被选中而下发，视为目标为机器人；
+//   - 自己戳自己（from.id == to.id / from.is_you == true）忽略；
+//   - 其他群友戳别人（to.is_you == false）忽略，也不能走普通消息事件。
+//
+// 符合条件的转成 OneBot 风格 notice/notify/poke 事件，target_id=selfID 使
+// ZeroBot 的 zero.OnlyToMe 成立，供 chat 插件恢复"戳一戳BOT"反应。
+func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
+	if ev.GroupOpenID == "" {
+		return
+	}
+	n := ev.Nudge
+	if n == nil {
+		n = &NudgeInfo{}
+	}
+	from := n.From
+	fromID := from.OpenID()
+	// 兼容事件只有 author 没有 nudge.from 的情况（部分字段缺失时的兜底）。
+	if fromID == "" && ev.Author != nil {
+		fromID = ev.Author.MemberOpenID
+		if fromID == "" {
+			fromID = ev.Author.ID
+		}
+	}
+	to := n.To
+	toID := to.OpenID()
+	// 目标判定：显式 is_you 优先；GROUP_AT_MESSAGE_CREATE 缺省 is_you 时按事件语义视为目标为机器人。
+	targetsBot := false
+	if to != nil && to.IsYou != nil {
+		targetsBot = *to.IsYou
+	} else if atBot {
+		targetsBot = true
+	}
+	fromIsYou := from != nil && from.IsYou != nil && *from.IsYou
+	fromIsBot := from != nil && from.Bot
+	selfPoke := fromID != "" && toID != "" && fromID == toID
+	if !targetsBot || fromID == "" || fromIsYou || fromIsBot || selfPoke {
+		b.log.Debugf("[poke] 忽略非群友戳机器人：group=%s from=%s to=%s targetsBot=%v selfPoke=%v",
+			ev.GroupOpenID, fromID, toID, targetsBot, selfPoke)
+		return
+	}
+
+	gid := b.ids.IID("group", ev.GroupOpenID)
+	b.rememberGroup(gid, ev.GroupOpenID)
+	uid := b.ids.IID("member", fromID)
+
+	// 记录昵称/头像（优先 nudge 字段，其次事件 author）。
+	username, card, role, avatar := "", "", "member", ""
+	if ev.Author != nil {
+		username, card, role, avatar = ev.Author.Username, ev.Author.MemberNickname, roleOf(ev.Author.MemberRole), ev.Author.Avatar
+	}
+	if from != nil {
+		if from.Username != "" {
+			username = from.Username
+		}
+		if from.MemberNickname != "" {
+			card = from.MemberNickname
+		}
+	}
+	b.rememberPerson(gid, uid, username, card, role, avatar)
+	if !strings.HasPrefix(ev.ID, "INJ_") && ev.ID != "" {
+		// 戳一戳作为群消息事件下发时带 id；建立被动票据，chat 的 SendChain 可优先
+		// 走被动回复（平台若不接受该 msg_id，基座会按既有错误链处理/降级）。
+		b.ids.PutMsg(ev.ID)
+		b.win.Touch(b.selfID, SceneGroup, ev.GroupOpenID, ev.ID, groupTicketLimit, groupPassiveTTL, fromID)
+	}
+	b.log.Infof("收到群戳一戳：group=%s from=%s target=self", ev.GroupOpenID, fromID)
+	b.emit(map[string]interface{}{
+		"post_type":   "notice",
+		"notice_type": "notify",
+		"sub_type":    "poke",
+		"time":        ev.Timestamp.Unix(),
+		"self_id":     b.selfID,
+		"user_id":     uid,
+		"group_id":    gid,
+		"target_id":   b.selfID,
+		"operator_id": uid,
+	}, p)
+}
+
 func (b *Bot) onC2CMessage(p *Payload) {
 	var ev MessageEvent
 	if !b.decode(p, &ev) {
+		return
+	}
+	// 戳一戳只适配群聊（官方只向机器人下发其他群友戳机器人的事件）；
+	// 单聊若出现 message_type=104/nudge 也不当作普通空正文消息处理。
+	if ev.MessageType == 104 || ev.Nudge.Valid() {
+		b.log.Debugf("[poke] 忽略单聊戳一戳事件")
 		return
 	}
 	if ev.Author == nil {

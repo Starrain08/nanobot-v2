@@ -64,13 +64,19 @@ func TestJoinLeaveNoticeToggleCommands(t *testing.T) {
 	drain(t, h.fp.Sent)
 
 	// 普通成员不能操作。
-	if got := h.say(group, "U_JL_MEMBER", "member", "/关闭入群退群消息提示"); got != "" {
+	if got := h.say(group, "U_JL_MEMBER", "member", "/关闭入群退群提示"); got != "" {
 		t.Fatalf("普通成员不应能关闭入群退群提示: %q", got)
 	}
+	// 旧称/别名不再识别，避免指令混乱。
+	for _, oldAlias := range []string{"/关闭入群退群消息提示", "/关闭入群、退群消息提示", "/关闭入群/退群消息提示"} {
+		if got := h.say(group, "U_JL_ADMIN", "admin", oldAlias); got != "" {
+			t.Fatalf("旧别名 %q 不应再被识别，却收到回复: %q", oldAlias, got)
+		}
+	}
 
-	// 关闭（带顿号别名）→ 新成员入群不发任何提示。
-	got := h.say(group, "U_JL_ADMIN", "admin", "/关闭入群、退群消息提示")
-	if !strings.Contains(got, "已关闭入群退群消息提示") {
+	// 关闭 → 新成员入群不发任何提示。
+	got := h.say(group, "U_JL_ADMIN", "admin", "/关闭入群退群提示")
+	if !strings.Contains(got, "已关闭入群退群提示") {
 		t.Fatalf("关闭提示回复异常: %q", got)
 	}
 	drain(t, h.fp.Sent)
@@ -81,9 +87,9 @@ func TestJoinLeaveNoticeToggleCommands(t *testing.T) {
 	feedLeaveRaw(t, h, groupOID, h.uid("U_JL_NEW1"))
 	waitNoSend(t, h, 500*time.Millisecond, "关闭后退群不应发提示")
 
-	// 开启（斜杠别名）→ 新成员入群恢复欢迎提示。
-	got = h.say(group, "U_JL_ADMIN", "admin", "/开启入群/退群消息提示")
-	if !strings.Contains(got, "已开启入群退群消息提示") {
+	// 开启 → 新成员入群恢复欢迎提示。
+	got = h.say(group, "U_JL_ADMIN", "admin", "/开启入群退群提示")
+	if !strings.Contains(got, "已开启入群退群提示") {
 		t.Fatalf("开启提示回复异常: %q", got)
 	}
 	drain(t, h.fp.Sent)
@@ -117,15 +123,15 @@ func TestJoinLeaveNoticeToggleCommands(t *testing.T) {
 	defer h2.close()
 	h2.fp.DenyProactive = true
 	group2 := fmt.Sprintf("G_JL_DENY_%d", time.Now().UnixNano())
-	got = h2.say(group2, "U_JL_ADMIN2", "admin", "/开启入群退群消息提示")
+	got = h2.say(group2, "U_JL_ADMIN2", "admin", "/开启入群退群提示")
 	if !strings.Contains(got, "该功能依赖主动消息") || !strings.Contains(got, "允许主动发送") {
 		t.Fatalf("开启命令应被 guard 主动消息门控拦截，实际: %q", got)
 	}
-	if strings.Contains(got, "已开启入群退群消息提示") {
+	if strings.Contains(got, "已开启入群退群提示") {
 		t.Fatalf("被门控拦截时不应提示已开启: %q", got)
 	}
-	got = h2.say(group2, "U_JL_ADMIN2", "admin", "/关闭入群退群消息提示")
-	if !strings.Contains(got, "已关闭入群退群消息提示") {
+	got = h2.say(group2, "U_JL_ADMIN2", "admin", "/关闭入群退群提示")
+	if !strings.Contains(got, "已关闭入群退群提示") {
 		t.Fatalf("未允许主动消息时仍应允许关闭提示: %q", got)
 	}
 }

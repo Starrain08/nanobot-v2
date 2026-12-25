@@ -106,7 +106,7 @@ go run ./cmd/nanobot -config bots.yaml          # 多机器人 / Webhook
 | 群成员列表/信息 | ⚠️ 白名单 | 平台标注 11253 + 内邀，未获资格时返回错误 |
 | 踢人 / 黑名单 | ⚠️ 白名单 | 同上 |
 | `bot_state` | ⚠️ 白名单 | 可查 `allow_proactive_msg` / `recv_msg_setting` |
-| 合并转发 / 戳一戳 / 点赞 / 群文件 / 好友列表 | ❌ | 官方无对应接口，返回 `retcode 1404` |
+| 发送戳一戳接口 / 合并转发 / 点赞 / 群文件 / 好友列表 | ❌ | 官方无对应发送接口，返回 `retcode 1404`；但群友戳机器人的事件可接收（`message_type=104 / nudge`，见下文聊天插件说明） |
 
 > 未实现不是"忘了"，是平台没有：这些 action 一调用就返回
 > `1404 unsupported action`，插件可以用 `zero.RequireCap` 提前规避。
@@ -119,8 +119,8 @@ go run ./cmd/nanobot -config bots.yaml          # 多机器人 / Webhook
 | `buckshot` | 上游移植 | 恶魔轮盘.创建游戏 / 加入游戏 / 开始游戏 / 对战信息 / 道具说明 / 结束游戏；禁言设置（管理员） |
 | `manage` | 自研 | `/插件列表` `/服务列表` `/插件状态` `/我的ID` `/用法 服务` `/启用 插件` `/禁用 插件` `/还原 插件` |
 | `feedback` | 自研 | `反馈 内容` `反馈补充 编号 内容` `我的反馈`；管理员（`super_openids`）：`反馈列表` `反馈详情` `反馈处理` `反馈修复` `反馈关闭` `反馈追问`（带按钮）、`设置反馈收集群 [查看|关闭]` |
-| `manager` | 上游移植 | 禁言/解禁/自闭、踢出、撤回、私聊转发、定时提醒、欢迎语/告别辞 |
-| `chat` | 上游移植 | @机器人 打招呼、`空调开` `空调关` `群温度` `设置温度25` |
+| `manager` | 上游移植 | 禁言/解禁/自闭、踢出、私聊转发、定时提醒、欢迎语/告别辞、`开启入群退群提示` `关闭入群退群提示` |
+| `chat` | 上游移植 | @机器人 打招呼、`戳一戳BOT`（其他群友戳机器人时回复）、`空调开` `空调关` `群温度` `设置温度25` |
 | `aifalse` | 上游移植 | `自检`（本机 CPU/内存/磁盘/开机时长 + 基座收发统计，背景优先 pic.re，连不上时用随包素材兜底） `检查身体` `系统状态`（本机 CPU/内存/磁盘/开机时长 + 基座收发统计，背景用上游的 pic.re 随机图，按天缓存） |
 | `cpstory` | 上游移植 | `组cp @甲 @乙` / `组cp 甲 乙`、`磕cp 名字1 名字2`（普通群需先 @机器人） |
 | `breakrepeat` | 上游移植 | 打断复读 |
@@ -284,6 +284,16 @@ guard.RequireFullMemberList(`^娶群友\s*$`)
 
 成员列表权限探测结果按群缓存 10 分钟，不会每条指令都打接口。
 
+### 群戳一戳事件（message_type=104 / nudge）
+
+官方 BOT 能接收群友戳机器人的事件，以普通群消息事件（`GROUP_AT_MESSAGE_CREATE` 或全量模式下的 `GROUP_MESSAGE_CREATE`）下发，带 `message_type: 104` 与 `nudge.from/nudge.to`（可为 `id/member_openid/user_openid`、`is_you`、`bot` 等）。基座处理规则：
+
+- 只把**其他群友戳机器人**的事件转成 OneBot 风格的 `notice/notify/poke`（`notice_type=notify`、`sub_type=poke`、`target_id=self_id`），使 `zero.OnlyToMe` 成立；
+- 目标判定：`to.is_you == true`；`GROUP_AT_MESSAGE_CREATE` 下若缺少 `is_you`，按该事件只会因机器人被选中而下发视为戳机器人；
+- 忽略：自己戳自己（`from.id == to.id` / `from.is_you == true`）、戳其他群友（`to.is_you == false`）、`from.bot == true`、以及 C2C 戳一戳；被忽略的戳一戳不会落成空正文消息（避免 chat 的 @ 空正文反应误触发）；
+- 戳一戳事件携带的 `id` 会建立群被动票据，chat 的 `SendChain` 优先走被动回复；
+- `chat` 插件恢复上游「戳一戳BOT」反应，使用与上游一致的令牌桶：5 分钟 8 块，优先一次消耗 3 块回复 `请不要戳{bot} >_<`，否则消耗 1 块回复 `喂(#\`O′) 戳{bot} 干嘛！`，耗尽则忽略。
+
 ### 主动消息能力门控
 
 需要机器人主动发消息的功能（群管定时提醒、入群验证等）在群主未打开「允许主动发送」时无法工作。
@@ -302,7 +312,7 @@ if !guard.ProactiveAllowed(ctx) {
 - `RequireProactive` 登记的命令在进入目标 control 插件前由 guard 检查；当前群未允许主动消息（或 `bot_state` 查询失败）时，统一回复提示并阻断；
 - `ProactiveAllowed(ctx)` 供事件驱动发送的插件复用，当前群允许主动消息时返回 `true`，否则返回 `false`；
 - `能力检查` 会同时显示群成员列表、接收全量消息、主动消息、管理员权限四类状态；
-- 当前已接入：`manager`（定时提醒创建、开启入群/退群消息提示命令登记为 `RequireProactive`；真实入群欢迎/退群提醒在 handler 内用 `ProactiveAllowed` 判断）、`joinverify`（开启/测试命令登记为 `RequireProactive`；入群/退群/超时/按钮刷新等事件路径在 `sendChallenge`、`sendText` 内用 `ProactiveAllowed` 检查）；
+- 当前已接入：`manager`（定时提醒创建、`开启入群退群提示` 命令登记为 `RequireProactive`；真实入群欢迎/退群提醒在 handler 内用 `ProactiveAllowed` 判断）、`joinverify`（开启/测试命令登记为 `RequireProactive`；入群/退群/超时/按钮刷新等事件路径在 `sendChallenge`、`sendText` 内用 `ProactiveAllowed` 检查）；
 - `feedback` 的异步通知仍按其自身设计尝试主动发送并回退/排队，不登记为消息命令门控（提交反馈本身被动回执可用）。
 
 ```
@@ -312,14 +322,16 @@ if !guard.ProactiveAllowed(ctx) {
   接收全量消息：❓ 未确认（收到一条群消息或开关事件后才有结论）
 ```
 
-### 群管入群/退群消息提示开关
+### 群管入群/退群提示开关
 
 群管（`manager`）支持按群开启/关闭入群欢迎与退群告别提示（群管理员/群主/超管可用；默认开启）：
 
 | 指令 | 说明 |
 |---|---|
-| `开启入群退群消息提示` / `开启入群、退群消息提示` / `开启入群/退群消息提示` | 开启本群入群/退群提示；需要本群允许主动消息，未授权时由 guard 直接提示开启「允许主动发送」并拦截 |
-| `关闭入群退群消息提示` / `关闭入群、退群消息提示` / `关闭入群/退群消息提示` | 关闭本群入群/退群提示；不依赖主动消息权限，关闭后仅屏蔽 manager 的欢迎语/告别辞，不影响入群验证等其他插件 |
+| `开启入群退群提示` | 开启本群入群/退群提示；需要本群允许主动消息，未授权时由 guard 直接提示开启「允许主动发送」并拦截 |
+| `关闭入群退群提示` | 关闭本群入群/退群提示；不依赖主动消息权限，关闭后仅屏蔽 manager 的欢迎语/告别辞，不影响入群验证等其他插件 |
+
+> 仅支持以上两个规范指令；不提供顿号、斜杠、加“消息”等别名，以免指令混乱。
 
 开关保存在 `data/manager/config.db` 的 `notice_setting` 表，按群持久化；旧数据没有记录时默认开启。
 

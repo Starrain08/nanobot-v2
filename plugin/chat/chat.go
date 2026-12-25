@@ -1,7 +1,9 @@
 // Package chat 基础反应 + 群空调，移植自 ZeroBot-Plugin/plugin/chat。
 //
 // 与上游的差异：
-//   - 去掉「戳一戳」：官方 QQ Bot API 没有 poke 事件，这条永远收不到；
+//   - 「戳一戳」已恢复：官方会以 message_type=104 / nudge 消息事件下发戳一戳，
+//     但只下发其他群友戳机器人的事件；基座将其转成 notice/notify/poke，
+//     本插件按上游的令牌桶限频回复；
 //   - 昵称取值抽成 botName()，READY 之前回调也有兜底。
 package chat
 
@@ -9,10 +11,12 @@ import (
 	"math/rand"
 	"strconv"
 	"sync"
+	"time"
 
 	ctrl "github.com/FloatTech/zbpctrl"
 	"github.com/FloatTech/zbputils/control"
 	zero "github.com/wdvxdr1123/ZeroBot"
+	"github.com/wdvxdr1123/ZeroBot/extension/rate"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
@@ -63,10 +67,12 @@ func botName() string {
 
 func init() {
 	var ac aircon
+	poke := rate.NewManager[int64](time.Minute*5, 8) // 戳一戳令牌桶：5 分钟 8 块
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
 		DisableOnDefault: false,
 		Brief:            "基础反应, 群空调",
 		Help: "- [@BOT]（无正文）\n" +
+			"- 戳一戳BOT（其他群友戳机器人时触发）\n" +
 			"- 空调开\n- 空调关\n- 群温度\n- 设置温度[正整数]\n",
 	})
 
@@ -80,6 +86,25 @@ func init() {
 				"这里是" + name + "(っ●ω●)っ",
 				name + "不在呢~",
 			}[rand.Intn(4)]))
+		})
+
+	// 戳一戳：基座只把"其他群友戳机器人"的官方 nudge 事件转成 notice/notify/poke，
+	// target_id=selfID 使 zero.OnlyToMe 成立。按上游 chat 的令牌桶限频：
+	// 5 分钟 8 块；一次消耗 3 块时回复"请不要戳"，否则消耗 1 块回复"干嘛"；耗尽则忽略。
+	engine.On("notice/notify/poke", zero.OnlyToMe).SetBlock(false).
+		Handle(func(ctx *zero.Ctx) {
+			if ctx.Event.GroupID == 0 {
+				return // 仅群聊戳一戳
+			}
+			name := botName()
+			switch {
+			case poke.Load(ctx.Event.GroupID).AcquireN(3):
+				ctx.SendChain(message.Text("请不要戳", name, " >_<"))
+			case poke.Load(ctx.Event.GroupID).Acquire():
+				ctx.SendChain(message.Text("喂(#`O′) 戳", name, "干嘛！"))
+			default:
+				// 频繁触发，不回复
+			}
 		})
 
 	// 群空调
