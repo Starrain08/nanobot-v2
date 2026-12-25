@@ -302,7 +302,7 @@ if !guard.ProactiveAllowed(ctx) {
 - `RequireProactive` 登记的命令在进入目标 control 插件前由 guard 检查；当前群未允许主动消息（或 `bot_state` 查询失败）时，统一回复提示并阻断；
 - `ProactiveAllowed(ctx)` 供事件驱动发送的插件复用，当前群允许主动消息时返回 `true`，否则返回 `false`；
 - `能力检查` 会同时显示群成员列表、接收全量消息、主动消息、管理员权限四类状态；
-- 当前已接入：`manager`（定时提醒创建命令登记为 `RequireProactive`；真实入群欢迎/退群提醒在 handler 内用 `ProactiveAllowed` 判断）、`joinverify`（开启/测试命令登记为 `RequireProactive`；入群/退群/超时/按钮刷新等事件路径在 `sendChallenge`、`sendText` 内用 `ProactiveAllowed` 检查）；
+- 当前已接入：`manager`（定时提醒创建、开启入群/退群消息提示命令登记为 `RequireProactive`；真实入群欢迎/退群提醒在 handler 内用 `ProactiveAllowed` 判断）、`joinverify`（开启/测试命令登记为 `RequireProactive`；入群/退群/超时/按钮刷新等事件路径在 `sendChallenge`、`sendText` 内用 `ProactiveAllowed` 检查）；
 - `feedback` 的异步通知仍按其自身设计尝试主动发送并回退/排队，不登记为消息命令门控（提交反馈本身被动回执可用）。
 
 ```
@@ -311,6 +311,17 @@ if !guard.ProactiveAllowed(ctx) {
   群成员列表接口：❌ 不可用
   接收全量消息：❓ 未确认（收到一条群消息或开关事件后才有结论）
 ```
+
+### 群管入群/退群消息提示开关
+
+群管（`manager`）支持按群开启/关闭入群欢迎与退群告别提示（群管理员/群主/超管可用；默认开启）：
+
+| 指令 | 说明 |
+|---|---|
+| `开启入群退群消息提示` / `开启入群、退群消息提示` / `开启入群/退群消息提示` | 开启本群入群/退群提示；需要本群允许主动消息，未授权时由 guard 直接提示开启「允许主动发送」并拦截 |
+| `关闭入群退群消息提示` / `关闭入群、退群消息提示` / `关闭入群/退群消息提示` | 关闭本群入群/退群提示；不依赖主动消息权限，关闭后仅屏蔽 manager 的欢迎语/告别辞，不影响入群验证等其他插件 |
+
+开关保存在 `data/manager/config.db` 的 `notice_setting` 表，按群持久化；旧数据没有记录时默认开启。
 
 ### 权限模型：群管 + 超管
 

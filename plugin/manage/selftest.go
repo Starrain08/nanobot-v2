@@ -74,7 +74,7 @@ func selfTest(ctx *zero.Ctx) {
 	case t.Events == 0:
 		b.WriteString("\n结论：一条事件都没收到 —— 检查 WebSocket 是否在线、intents 是否包含群消息。")
 	case t.SendsFailed > 0 && t.SendsOK == 0:
-		b.WriteString("\n结论：能收不能发 —— 看日志里的 [api] send_msg 错误码。")
+		b.WriteString("\n结论：能收不能发 —— 看日志里的 [api] send_group_msg / send_private_msg / send_msg 错误码。")
 	default:
 		b.WriteString("\n结论：收发链路正常，问题在具体插件或权限。")
 	}

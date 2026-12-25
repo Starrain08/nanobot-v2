@@ -73,7 +73,7 @@ func init() {
 			return
 		}
 		if _, ok := testmenu.Find(cmd); !ok {
-			reply(ctx, hit.EventID, "未知的测试指令")
+			reply(ctx, hit.EventID, "未知的测试指令，请重新发送「测试模式」刷新菜单。")
 			return
 		}
 		uid := ctx.Event.UserID
@@ -88,7 +88,7 @@ func init() {
 		// 测试模式整个菜单仅管理员/超管可用，其按钮回调也统一校验，避免普通成员
 		// 通过旧消息上的按钮或伪造回调触发测试指令。
 		if !interactionAdmin(ctx, hit.GID, uid) {
-			reply(ctx, hit.EventID, "这个测试仅本群管理员可用。")
+			reply(ctx, hit.EventID, "这个测试仅本群管理员或机器人超管可用。")
 			return
 		}
 		if strings.HasPrefix(cmd, "echo") {

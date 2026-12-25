@@ -4,6 +4,7 @@ package manager
 import (
 	"context"
 	"math/rand"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/FloatTech/zbputils/ctxext"
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	"github.com/FloatTech/NanoBot/v2/plugin/manager/timer"
 )
@@ -33,7 +35,6 @@ const (
 		"- 禁言@QQ 1分钟\n" +
 		"- 解除禁言 @QQ\n" +
 		"- 我要自闭 1分钟\n" +
-		"- 对信息回复: 撤回\n" +
 
 		"- 踢出群聊@QQ\n" +
 		"- 私聊转发 0000 XXX\n" +
@@ -49,6 +50,8 @@ const (
 		"- 测试欢迎语\n" +
 		"- 设置告别辞 参数同设置欢迎语\n" +
 		"- 测试告别辞\n" +
+		"- 开启入群退群消息提示（群主/管理员；也可写 开启入群、退群消息提示）\n" +
+		"- 关闭入群退群消息提示（群主/管理员；也可写 关闭入群、退群消息提示）\n" +
 		"Tips: {at}艾特被欢迎者 {nickname}被欢迎者昵称 {avatar}被欢迎者头像（markdown 图片） {uid}被欢迎者ID {gid}当前群ID {groupname}群名\n" +
 		"注：官方 API 没有 QQ 号，{uid}/{gid} 是 openid 映射后的内部 ID；欢迎语以 markdown 发送，@ 与头像才能正常显示"
 )
@@ -80,6 +83,8 @@ func init() { // 插件主体
 	guard.RequireProactive(
 		`^在(.{1,2})月(.{1,3}日|每?周.?)的(.{1,3})点(.{1,3})分时(用.+)?提醒大家(.*)`,
 		`^在"(.*)"时(用.+)?提醒大家(.*)`,
+		// 开启入群/退群提示后，欢迎语/告别辞只能靠主动消息发送；开启前先由 guard 检查。
+		`^开启\s*入群[、/]?\s*退群\s*(消息)?提示$`,
 	)
 
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
@@ -112,6 +117,7 @@ func init() { // 插件主体
 			{"welcome", &welcome{}},
 			{"member", &member{}},
 			{"farewell", &welcome{}},
+			{"notice_setting", &noticeSetting{}},
 		} {
 			if err := db.Create(c.name, c.v); err != nil {
 				logrus.Errorf("[manager] 建表 %s 失败，群管功能已禁用: %v", c.name, err)
@@ -380,6 +386,40 @@ func init() { // 插件主体
 				),
 			)
 		})
+	// 开启/关闭入群、退群消息提示（群管理员/群主；超管也可）
+	//
+	// 默认开启（保持原有行为）。关闭后仅屏蔽 manager 的入群欢迎/退群告别提示，
+	// 不影响入群验证等其他插件。开启命令依赖主动消息，已由 guard.RequireProactive
+	// 在入口前置门控；关闭命令不需要主动消息权限，权限被关闭后仍可执行。
+	engine.On("message", zero.OnlyGroup, zero.AdminPermission, joinLeaveNoticeRule).SetBlock(true).
+		Handle(func(ctx *zero.Ctx) {
+			if !needDB(ctx) {
+				return
+			}
+			m := joinLeaveNoticeRE.FindStringSubmatch(strings.TrimSpace(textutil.Plain(ctx)))
+			if len(m) < 2 {
+				return
+			}
+			enable := m[1] == "开启"
+			if enable && !guard.ProactiveAllowed(ctx) {
+				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
+					"当前群未允许机器人主动发消息，入群/退群消息提示需要主动消息权限。\n"+
+						"请群主在机器人资料页 → 设置 中打开「允许主动发送」后再试。"))
+				return
+			}
+			if err := setJoinLeaveNotice(ctx.Event.GroupID, enable); err != nil {
+				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text("设置入群退群消息提示失败："+err.Error()))
+				return
+			}
+			if enable {
+				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
+					"已开启入群退群消息提示。\n新成员入群/成员退群时，将发送本群设置的欢迎语/告别辞（未设置时发送默认提示）。"))
+			} else {
+				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
+					"已关闭入群退群消息提示。\n本群不再发送入群欢迎语和退群告别提示（不影响入群验证等其他功能）。"))
+			}
+		})
+
 	// 入群欢迎
 	//
 	// 注意：GROUP_MEMBER_ADD 不支持 event_id 被动回复（平台 40034027），
@@ -390,6 +430,12 @@ func init() { // 插件主体
 				return
 			}
 			if ctx.Event.NoticeType == "group_increase" && ctx.Event.SelfID != ctx.Event.UserID {
+				if !needDB(ctx) {
+					return
+				}
+				if !joinLeaveNoticeEnabled(ctx.Event.GroupID) {
+					return
+				}
 				if !guard.ProactiveAllowed(ctx) {
 					logrus.Debugln("[manager] 本群未允许主动消息，跳过入群欢迎语")
 					return
@@ -410,6 +456,12 @@ func init() { // 插件主体
 				return
 			}
 			if ctx.Event.NoticeType == "group_decrease" {
+				if !needDB(ctx) {
+					return
+				}
+				if !joinLeaveNoticeEnabled(ctx.Event.GroupID) {
+					return
+				}
 				if !guard.ProactiveAllowed(ctx) {
 					logrus.Debugln("[manager] 本群未允许主动消息，跳过退群提醒")
 					return
@@ -491,6 +543,46 @@ func init() { // 插件主体
 				ctx.SendChain(message.Text(ctx.CardOrNickName(userid), "(", userid, ")", "离开了我们..."))
 			}
 		})
+}
+
+// joinLeaveNoticeRE 匹配开启/关闭入群、退群消息提示指令，兼容是否带顿号/斜杠、
+// 以及“消息”二字可省略的写法。输入应为 textutil.Plain 后的纯文本。
+var joinLeaveNoticeRE = regexp.MustCompile(`^(开启|关闭)\s*入群[、/]?\s*退群\s*(消息)?提示$`)
+
+func joinLeaveNoticeRule(ctx *zero.Ctx) bool {
+	return joinLeaveNoticeRE.MatchString(strings.TrimSpace(textutil.Plain(ctx)))
+}
+
+// noticeSetting 保存每个群的入群/退群消息提示开关；没有记录时默认开启，
+// 以保持本插件原有行为。
+type noticeSetting struct {
+	GrpID   int64 `db:"gid"`
+	Enabled int   `db:"enabled"`
+}
+
+// joinLeaveNoticeEnabled 返回某群是否开启入群/退群消息提示（默认 true）。
+func joinLeaveNoticeEnabled(gid int64) bool {
+	var st noticeSetting
+	if err := db.Find("notice_setting", &st, "WHERE gid = ?", gid); err != nil {
+		return true
+	}
+	return st.Enabled != 0
+}
+
+// setJoinLeaveNotice 写入某群的入群/退群消息提示开关。
+func setJoinLeaveNotice(gid int64, enabled bool) error {
+	val := 0
+	if enabled {
+		val = 1
+	}
+	res, err := db.Exec("UPDATE notice_setting SET enabled = ? WHERE gid = ?", val, gid)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	return db.Insert("notice_setting", &noticeSetting{GrpID: gid, Enabled: val})
 }
 
 // welcomeMarkdown 把欢迎语/告别辞模板渲染成 **markdown 正文**。

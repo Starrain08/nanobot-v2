@@ -49,9 +49,10 @@ func eventDiagText(bot *nb.Bot) string {
 	if memberSeen {
 		b.WriteString("✅ 事件里有 MEMBER 相关类型，说明平台会推群成员事件。")
 	} else {
-		b.WriteString("⚠️ 没有 MEMBER 相关事件。若刚做过进退群测试，说明平台没有推送：\n" +
-			"   · 需要机器人是群管理员；\n" +
-			"   · 需要在开放平台确认已开通「群成员事件」能力。")
+		b.WriteString("⚠️ 还没有收到 MEMBER 相关事件。若刚做过进退群测试，请检查：\n" +
+			"   · 机器人网关 intents 是否包含 GROUP_MEMBER_EVENT（1<<24），旧构建可能缺少这一位；\n" +
+			"   · 网关是否在线/是否发生断线丢事件；\n" +
+			"   · 再发一次进退群测试后查看 /事件诊断。")
 	}
 	return b.String()
 }
