@@ -102,3 +102,90 @@ func TestFeedbackCollectorGroupCommandAndRouting(t *testing.T) {
 		t.Fatalf("关闭收集群后工单仍发到了旧收集群 %d 次", n)
 	}
 }
+
+// 追问后反馈人补充信息：补充内容要汇总到反馈收集群（带管理按钮），
+// 不是只入库和回执给反馈人。
+func TestFeedbackSupplementNotifiesCollectorGroup(t *testing.T) {
+	h := newFBHarness(t)
+	// 确保本用例开始前没有遗留收集群配置，并注册清理。
+	h.feedPrivate("U_ADMIN2_", "设置反馈收集群 关闭")
+	if _, ok := h.waitFor("反馈工单收集群已关闭", 3*time.Second); !ok {
+		t.Fatal("清理旧收集群配置没有回复")
+	}
+	t.Cleanup(func() {
+		h.feedPrivate("U_ADMIN2_", "设置反馈收集群 关闭")
+		_, _ = h.waitFor("反馈工单收集群已关闭", 1500*time.Millisecond)
+	})
+	h.feed("G_COLL_SUP", "U_ADMIN_", "admin", "设置反馈收集群")
+	if _, ok := h.waitFor("反馈工单收集群已设置为当前群", 3*time.Second); !ok {
+		t.Fatal("设置收集群失败")
+	}
+
+	id := h.submit("G_SRC_SUP", "U_SRC_SUP", "追问后补充收集测试的原始问题")
+	if _, ok := h.waitFor(fmt.Sprintf("## 反馈 #%d · 待处理", id), 3*time.Second); !ok {
+		t.Fatal("新反馈没有汇总到收集群")
+	}
+
+	// 管理员在收集群追问 -> 状态变为待补充，反馈人在原群收到追问通知。
+	h.feed("G_COLL_SUP", "U_ADMIN_", "admin", fmt.Sprintf("反馈追问 %d 请补充复现步骤", id))
+	ask, ok := h.waitFor(fmt.Sprintf("**反馈 #%d 需要补充信息**", id), 3*time.Second)
+	if !ok {
+		t.Fatal("追问通知没有发给反馈人")
+	}
+	if !strings.Contains(ask.Path, h.gid("G_SRC_SUP")) {
+		t.Fatalf("追问通知应回到原提交群: path=%s", ask.Path)
+	}
+
+	// 反馈人补充信息 -> 回执给自己，同时收集群收到补充卡片。
+	supplementText := "补充：安卓QQ点击回调按钮提示无权限操作，日志已上传 TAIL_SUPPLEMENT_MARKER"
+	h.feed("G_SRC_SUP", "U_SRC_SUP", "member", fmt.Sprintf("反馈补充 %d %s", id, supplementText))
+	if _, ok := h.waitFor(fmt.Sprintf("已补充到反馈 #%d", id), 3*time.Second); !ok {
+		t.Fatal("反馈人没有收到补充成功回执")
+	}
+	card, ok := h.waitFor(fmt.Sprintf("## 反馈 #%d 收到补充信息", id), 3*time.Second)
+	if !ok {
+		t.Fatal("反馈收集群没有收到补充信息卡片")
+	}
+	if !strings.Contains(card.Path, "/v2/groups/"+h.gid("G_COLL_SUP")+"/messages") {
+		t.Fatalf("补充信息卡片应发到收集群 %s，实际 path=%s", h.gid("G_COLL_SUP"), card.Path)
+	}
+	text := card.Text()
+	for _, want := range []string{"**补充内容**", "安卓QQ点击回调按钮提示无权限操作", "TAIL_SUPPLEMENT_MARKER", "**当前状态**：待补充"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("收集群补充卡片缺少 %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, h.gid("G_SRC_SUP")) || strings.Contains(text, h.uid("U_SRC_SUP")) {
+		t.Fatalf("群内补充卡片不应暴露原始 openid: %s", text)
+	}
+	rawCard, _ := json.Marshal(card.Raw)
+	for _, want := range []string{"fb:doing:", "fb:fixed:", "keyboard"} {
+		if !strings.Contains(string(rawCard), want) {
+			t.Fatalf("收集群补充卡片缺少管理按钮/键盘 %q: %s", want, rawCard)
+		}
+	}
+}
+
+// 没有配置收集群时，补充信息回退私聊通知所有 super_openids。
+func TestFeedbackSupplementNotifyAdminsWhenNoCollector(t *testing.T) {
+	h := newFBHarness(t)
+	h.feedPrivate("U_ADMIN2_", "设置反馈收集群 关闭")
+	if _, ok := h.waitFor("反馈工单收集群已关闭", 3*time.Second); !ok {
+		t.Fatal("清理收集群配置没有回复")
+	}
+	id := h.submit("G_SUP_FB", "U_SUP_FB", "无收集群时补充信息回退私聊通知测试")
+	h.feed("G_SUP_FB", "U_SUP_FB", "member", fmt.Sprintf("反馈补充 %d 无收集群回退私聊的补充内容", id))
+	if _, ok := h.waitFor(fmt.Sprintf("已补充到反馈 #%d", id), 3*time.Second); !ok {
+		t.Fatal("补充回执没有回复")
+	}
+	msg, ok := h.waitFor(fmt.Sprintf("收到反馈 #%d 的补充信息", id), 3*time.Second)
+	if !ok {
+		t.Fatal("无收集群时没有私聊通知超管补充信息")
+	}
+	if !strings.HasPrefix(msg.Path, "/v2/users/") {
+		t.Fatalf("补充通知回退应走私聊: path=%s", msg.Path)
+	}
+	if !strings.Contains(msg.Text(), "无收集群回退私聊的补充内容") {
+		t.Fatalf("私聊补充通知缺补充内容: %s", msg.Text())
+	}
+}

@@ -259,6 +259,13 @@ func handleSupplement(ctx *zero.Ctx) {
 		return
 	}
 	replyText(ctx, fmt.Sprintf("已补充到反馈 #%d。", id))
+	// 补充信息也要像新工单一样收集：配置了反馈收集群时发到收集群（带处理按钮），
+	// 否则/发送失败时回退私聊超管。通知异步执行，不阻塞用户回执。
+	if fb, err := getFeedback(id, appID); err == nil {
+		notifyAdminsSupplement(bot, fb, content)
+	} else {
+		logrus.Warnf("[feedback] 读取补充后的反馈 #%d 失败，无法通知管理员: %v", id, err)
+	}
 }
 
 var (

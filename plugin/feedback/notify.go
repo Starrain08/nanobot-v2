@@ -73,6 +73,44 @@ func sendCollectorTicket(bot *nb.Bot, groupOID string, fb *feedbackRow) error {
 	return err
 }
 
+// sendCollectorSupplement 把补充信息以带操作按钮的卡片发送到收集群。
+func sendCollectorSupplement(bot *nb.Bot, groupOID string, fb *feedbackRow, supplement string) error {
+	bot.Caps().SetProactive(nb.SceneGroup, groupOID, true)
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+	defer cancel()
+	_, err := bot.SendGroup(ctx, groupOID, message.Message{
+		nb.MarkdownSegment(feedbackSupplementCardMarkdown(fb, supplement)),
+		nb.KeyboardSegment(adminTicketKeyboard(bot, fb.ID)),
+	})
+	return err
+}
+
+// notifyAdminsSupplement 通知管理员工单收到补充信息：配置了收集群时汇总到
+// 收集群（卡片带管理按钮）；未配置或发送失败时回退私聊所有 super_openids。
+// 与 notifyAdminsNewFeedback 一样异步执行，发送失败不影响用户补充本身。
+func notifyAdminsSupplement(bot *nb.Bot, fb *feedbackRow, supplement string) {
+	go func() {
+		if groupOID, err := collectGroupOpenID(bot.AppID()); err == nil && groupOID != "" {
+			if err := sendCollectorSupplement(bot, groupOID, fb, supplement); err == nil {
+				return
+			} else {
+				logrus.Warnf("[feedback] 发送反馈 #%d 补充信息到收集群失败，回退私聊通知管理员: %v", fb.ID, err)
+			}
+		} else if err != nil {
+			logrus.Warnf("[feedback] 读取收集群配置失败，回退私聊通知管理员: %v", err)
+		}
+		text := adminSupplementText(fb, supplement)
+		for _, oid := range bot.SuperOpenIDs() {
+			if strings.TrimSpace(oid) == "" {
+				continue
+			}
+			if err := sendC2CText(bot, strings.TrimSpace(oid), text); err != nil {
+				logrus.Infof("[feedback] 私聊通知管理员补充信息失败 %s: %v", oid, err)
+			}
+		}
+	}()
+}
+
 // notifyAdminsNewFeedback 通知新反馈：配置了收集群时发到该群（带管理按钮卡片）；
 // 未配置或收集群发送失败时，回退为私聊通知每位 super_openids；私聊失败不影响提交。
 func notifyAdminsNewFeedback(bot *nb.Bot, fb *feedbackRow) {

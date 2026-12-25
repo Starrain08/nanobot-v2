@@ -127,6 +127,34 @@ func adminNewFeedbackText(f *feedbackRow) string {
 	return b.String()
 }
 
+// feedbackSupplementCardMarkdown 是反馈补充信息在收集群/群内的卡片。
+// 群内可见，openid 脱敏，补充正文清洗后展示；不携带原始 openid。
+func feedbackSupplementCardMarkdown(f *feedbackRow, supplement string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## 反馈 #%d 收到补充信息\n\n", f.ID)
+	fmt.Fprintf(&b, "**提交人**：%s\n\n", sanitizeForMarkdown(orDefault(f.Nickname, "群友")))
+	fmt.Fprintf(&b, "**用户**：`%s`\n\n", sanitizeForMarkdown(maskOpenID(f.UserOpenID)))
+	fmt.Fprintf(&b, "**群**：`%s`\n\n", sanitizeForMarkdown(maskOpenID(f.GroupOpenID)))
+	fmt.Fprintf(&b, "**当前状态**：%s\n\n", statusLabel(f.Status))
+	fmt.Fprintf(&b, "**补充内容**：\n%s\n", sanitizeForMarkdown(strings.TrimSpace(supplement)))
+	fmt.Fprintf(&b, "\n**时间**：%s\n", formatTime(f.UpdatedAt))
+	fmt.Fprintf(&b, "\n> 可在下方按钮继续处理工单；完整内容与附图请超管私聊机器人发送「反馈详情 %d」查看。\n", f.ID)
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// adminSupplementText 是无收集群/收集群发送失败时私聊通知超管的补充信息文本。
+func adminSupplementText(f *feedbackRow, supplement string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "收到反馈 #%d 的补充信息\n", f.ID)
+	fmt.Fprintf(&b, "提交人：%s\n", orDefault(f.Nickname, "群友"))
+	fmt.Fprintf(&b, "群：%s\n", f.GroupOpenID)
+	fmt.Fprintf(&b, "状态：%s\n", statusLabel(f.Status))
+	fmt.Fprintf(&b, "补充内容：%s\n", truncateRunes(strings.TrimSpace(supplement), 500))
+	fmt.Fprintf(&b, "\n处理命令：\n反馈处理 %d\n反馈修复 %d 说明\n反馈关闭 %d 原因\n反馈追问 %d 问题\n反馈详情 %d",
+		f.ID, f.ID, f.ID, f.ID, f.ID)
+	return b.String()
+}
+
 func orDefault(s, def string) string {
 	if strings.TrimSpace(s) == "" {
 		return def

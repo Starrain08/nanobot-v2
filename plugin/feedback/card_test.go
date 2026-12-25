@@ -43,3 +43,29 @@ func TestFeedbackSummaryAndMasking(t *testing.T) {
 		t.Fatalf("short mask unexpected: %q %q", maskOpenID(""), maskOpenID("abc"))
 	}
 }
+
+func TestFeedbackSupplementNotificationContent(t *testing.T) {
+	fb := &feedbackRow{
+		ID: 7, Nickname: "群友", UserOpenID: "USER_OPENID_LONG_123456",
+		GroupOpenID: "GROUP_OPENID_LONG_123456", Status: statusNeedInfo, UpdatedAt: 1790000000,
+	}
+	supp := "<qqbot-at-everyone /> 已补充复现步骤与日志"
+	card := feedbackSupplementCardMarkdown(fb, supp)
+	if strings.Contains(card, fb.UserOpenID) || strings.Contains(card, fb.GroupOpenID) {
+		t.Fatalf("supplement card leaked raw openid: %s", card)
+	}
+	if strings.Contains(card, "<qqbot-at-everyone") {
+		t.Fatalf("supplement card did not sanitize injection: %s", card)
+	}
+	for _, want := range []string{"收到补充信息", "已补充复现步骤与日志", "＜qqbot-at-everyone />", "待补充", "反馈详情 7"} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("supplement card missing %q: %s", want, card)
+		}
+	}
+	text := adminSupplementText(fb, supp)
+	for _, want := range []string{"收到反馈 #7 的补充信息", fb.GroupOpenID, "已补充复现步骤与日志", "反馈详情 7"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("admin supplement text missing %q: %s", want, text)
+		}
+	}
+}
