@@ -24,6 +24,8 @@ import (
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
+	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 )
@@ -65,7 +67,12 @@ func init() {
 		return false
 	})
 
-	engine.OnRegex(`^打劫`, getdb).SetBlock(true).Limit(ctxext.LimitByUser).
+	// 用 textutil.Plain 忽略前置 @ 段再匹配：按钮「指令按钮」会填入
+	// "@机器人 打劫 123456"，官方协议下这是 [at(机器人)][text(打劫 ...)]，
+	// 旧的 ^打劫 正则/OnRegex 锚定在 CQ 字符串开头会匹配失败导致无响应。
+	engine.On("message", zero.OnlyGroup, func(ctx *zero.Ctx) bool {
+		return strings.HasPrefix(strings.TrimSpace(textutil.Plain(ctx)), "打劫")
+	}, getdb).SetBlock(true).Limit(ctxext.LimitByUser).
 		Handle(func(ctx *zero.Ctx) {
 			uid := ctx.Event.UserID
 			victimID := robberyTarget(ctx)
@@ -126,11 +133,13 @@ func init() {
 				return
 			}
 			if err := police.insertRecord(victimID, uid); err != nil {
-				ctx.SendChain(message.At(uid), message.Text("[ERROR]:犯罪记录写入失败\n", err))
+				// QQ 官方群消息的文本类型不解析 <@openid>（会原样显示成 "<@...>"），
+				// 真正 @ 人必须走 markdown 的 <qqbot-at-user id="..." />。
+				ctx.SendChain(nb.MarkdownReplyTo(ctx, uid, "[ERROR]:犯罪记录写入失败\n"+err.Error()))
 			}
 
-			ctx.SendChain(message.At(uid), message.Text("打劫成功，钱包增加：", userIncrMoney, wallet.GetWalletName()))
-			ctx.SendChain(message.At(victimID), message.Text("保险公司对您进行了赔付，您实际损失：", victimDecrMoney, wallet.GetWalletName()))
+			ctx.SendChain(nb.MarkdownReplyTo(ctx, uid, "打劫成功，钱包增加："+strconv.Itoa(userIncrMoney)+wallet.GetWalletName()))
+			ctx.SendChain(nb.MarkdownReplyTo(ctx, victimID, "保险公司对您进行了赔付，您实际损失："+strconv.Itoa(victimDecrMoney)+wallet.GetWalletName()))
 		})
 }
 
