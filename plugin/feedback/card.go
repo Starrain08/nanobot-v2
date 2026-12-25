@@ -60,18 +60,54 @@ func formatTime(ts int64) string {
 }
 
 func feedbackCardMarkdown(f *feedbackRow) string {
+	return feedbackCardMarkdownWith(f, false)
+}
+
+// feedbackCardMarkdownForGroup 用于群聊（包括反馈收集群）：群内任何成员都
+// 能看到消息内容，因此 openid 一律脱敏；完整原始 openid 只在私聊详情里展示。
+// 附图不会跟随群内详情广播，超管可私聊机器人发送「反馈详情 编号」查看。
+func feedbackCardMarkdownForGroup(f *feedbackRow) string {
+	return feedbackCardMarkdownWith(f, true)
+}
+
+// maskOpenID 把 openid 脱敏为只保留首尾少量字符的展示形式。
+func maskOpenID(oid string) string {
+	oid = strings.TrimSpace(oid)
+	r := []rune(oid)
+	switch {
+	case len(r) == 0:
+		return "—"
+	case len(r) <= 4:
+		return "****"
+	case len(r) <= 8:
+		return string(r[:1]) + "****" + string(r[len(r)-1:])
+	default:
+		return string(r[:4]) + "…" + string(r[len(r)-4:])
+	}
+}
+
+func feedbackCardMarkdownWith(f *feedbackRow, maskIDs bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## 反馈 #%d · %s\n\n", f.ID, statusLabel(f.Status))
 	fmt.Fprintf(&b, "**提交人**：%s\n\n", sanitizeForMarkdown(orDefault(f.Nickname, "群友")))
-	fmt.Fprintf(&b, "**用户**：`%s`\n\n", sanitizeForMarkdown(f.UserOpenID))
-	fmt.Fprintf(&b, "**群**：`%s`\n\n", sanitizeForMarkdown(f.GroupOpenID))
+	userID, groupID, handlerID := f.UserOpenID, f.GroupOpenID, f.HandlerOpenID
+	if maskIDs {
+		userID = maskOpenID(userID)
+		groupID = maskOpenID(groupID)
+		handlerID = maskOpenID(handlerID)
+	}
+	fmt.Fprintf(&b, "**用户**：`%s`\n\n", sanitizeForMarkdown(userID))
+	fmt.Fprintf(&b, "**群**：`%s`\n\n", sanitizeForMarkdown(groupID))
 	fmt.Fprintf(&b, "**时间**：%s\n\n", formatTime(f.CreatedAt))
 	fmt.Fprintf(&b, "**内容**：\n%s\n", sanitizeForMarkdown(f.Content))
 	if imgs := imagePaths(f.Images); len(imgs) > 0 {
 		fmt.Fprintf(&b, "\n**附图**：%d 张（已保存到本地）\n", len(imgs))
 	}
 	if f.HandlerOpenID != "" {
-		fmt.Fprintf(&b, "\n**处理人**：`%s`\n", sanitizeForMarkdown(f.HandlerOpenID))
+		fmt.Fprintf(&b, "\n**处理人**：`%s`\n", sanitizeForMarkdown(handlerID))
+	}
+	if maskIDs {
+		fmt.Fprintf(&b, "\n> 群内只显示脱敏信息；完整详情与附图请超管私聊机器人发送「反馈详情 %d」查看。\n", f.ID)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -143,12 +179,12 @@ func userKeyboard(ownerOID string) nb.Keyboard {
 		RenderData: &nb.RenderData{Label: "写反馈", VisitedLabel: "写反馈", Style: 1},
 		Action: &nb.Action{
 			Type: 2, Data: "反馈 ",
-			Permission:    buttonPermission(ownerOID, false),
+			Permission:    buttonPermission(ownerOID),
 			UnsupportTips: "当前客户端不支持该按钮",
 		},
 	}
 	mine := nb.CallbackButton("我的反馈", "fb:mine:0")
-	mine.Action.Permission = buttonPermission(ownerOID, false)
+	mine.Action.Permission = buttonPermission(ownerOID)
 	return nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
 		{Buttons: []nb.Button{write, mine}},
 	}}}
@@ -156,42 +192,73 @@ func userKeyboard(ownerOID string) nb.Keyboard {
 
 func mineKeyboard(ownerOID string) nb.Keyboard {
 	mine := nb.CallbackButton("我的反馈", "fb:mine:0")
-	mine.Action.Permission = buttonPermission(ownerOID, false)
+	mine.Action.Permission = buttonPermission(ownerOID)
 	return nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{{Buttons: []nb.Button{mine}}}}}
 }
 
-// buttonPermission：卡片按钮优先只允许触发者本人点击（Type=0）；
-// 取不到 openid 时按调用方的 failClosed 选择仅管理者(1)或所有人(2)。
-func buttonPermission(ownerOID string, failClosed bool) *nb.Permission {
-	if ownerOID != "" {
-		return &nb.Permission{Type: 0, SpecifyUserIDs: []string{ownerOID}}
-	}
-	if failClosed {
+// buttonPermission 返回本人限定按钮权限（Type=0 + 触发者 openid）。
+// 取不到 openid 时 fail-closed 为仅管理者(Type=1)，绝不回退成所有人可点。
+func buttonPermission(ownerOID string) *nb.Permission {
+	ownerOID = strings.TrimSpace(ownerOID)
+	if ownerOID == "" {
 		return &nb.Permission{Type: 1}
+	}
+	return &nb.Permission{Type: 0, SpecifyUserIDs: []string{ownerOID}}
+}
+
+// adminButtonPermission 返回管理员工单按钮的客户端权限。
+//
+// QQ 客户端只认识 Type=0 指定用户清单；机器人超管来自 bots.yaml 的
+// super_openids，必须用 Type=0 逐一点名，客户端才会在点击时直接拦截普通成员
+// （桌面/安卓实测显示「无权限操作」，不会产生 INTERACTION_CREATE）。
+// 没有配置 super_openids 时返回 Type=2，仍由服务端 SuperUserPermission 兜底；
+// 不能返回空的 Type=0 列表，否则连超管也无法点击。
+func adminButtonPermission(bot *nb.Bot) *nb.Permission {
+	if bot != nil {
+		seen := make(map[string]struct{}, 4)
+		ids := make([]string, 0, 4)
+		for _, raw := range bot.SuperOpenIDs() {
+			oid := strings.TrimSpace(raw)
+			if oid == "" {
+				continue
+			}
+			if _, dup := seen[oid]; dup {
+				continue
+			}
+			seen[oid] = struct{}{}
+			ids = append(ids, oid)
+		}
+		if len(ids) > 0 {
+			return &nb.Permission{Type: 0, SpecifyUserIDs: ids}
+		}
 	}
 	return &nb.Permission{Type: 2}
 }
 
-func commandButton(label, data string) nb.Button {
+func commandButton(label, data string, perm *nb.Permission) nb.Button {
 	return nb.Button{
 		ID:         "fb_cmd_" + data,
 		RenderData: &nb.RenderData{Label: label, VisitedLabel: label, Style: 1},
 		Action: &nb.Action{
 			Type: 2, Data: data,
-			Permission:    &nb.Permission{Type: 2},
+			Permission:    perm,
 			UnsupportTips: "当前客户端不支持该按钮",
 		},
 	}
 }
 
 // adminTicketKeyboard 返回管理员工单卡片的操作按钮。
-// 回调/指令按钮都只做客户端入口；真正权限由回调与指令规则里的 SuperUserPermission 校验。
-func adminTicketKeyboard(id int64) nb.Keyboard {
+// 客户端用 Type=0 指定 super_openids（非超管点击直接提示无权限、不发事件）；
+// 服务端仍保留 SuperUserPermission 校验，作为旧客户端/伪造回调的兜底。
+func adminTicketKeyboard(bot *nb.Bot, id int64) nb.Keyboard {
+	perm := adminButtonPermission(bot)
 	doing := nb.CallbackButton("处理中", fmt.Sprintf("fb:doing:%d", id))
+	doing.Action.Permission = perm
 	fixed := nb.CallbackButton("已修复", fmt.Sprintf("fb:fixed:%d", id))
-	noteFix := commandButton("修复并说明", fmt.Sprintf("反馈修复 %d ", id))
-	closeBtn := commandButton("不处理", fmt.Sprintf("反馈关闭 %d ", id))
-	ask := commandButton("追问", fmt.Sprintf("反馈追问 %d ", id))
+	fixed.Action.Permission = perm
+	noteFix := commandButton("修复并说明", fmt.Sprintf("反馈修复 %d ", id), perm)
+	closeBtn := commandButton("不处理", fmt.Sprintf("反馈关闭 %d ", id), perm)
+	ask := commandButton("追问", fmt.Sprintf("反馈追问 %d ", id), perm)
 	return nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
 		{Buttons: []nb.Button{doing, fixed}},
 		{Buttons: []nb.Button{noteFix, closeBtn}},
@@ -199,14 +266,17 @@ func adminTicketKeyboard(id int64) nb.Keyboard {
 	}}}
 }
 
-func adminListKeyboard(page, totalPages int) nb.Keyboard {
+func adminListKeyboard(bot *nb.Bot, page, totalPages int) nb.Keyboard {
+	perm := adminButtonPermission(bot)
 	row := nb.Row{}
 	if page > 1 {
 		prev := nb.CallbackButton("上一页", fmt.Sprintf("fb:list:%d", page-1))
+		prev.Action.Permission = perm
 		row.Buttons = append(row.Buttons, prev)
 	}
 	if page < totalPages {
 		next := nb.CallbackButton("下一页", fmt.Sprintf("fb:list:%d", page+1))
+		next.Action.Permission = perm
 		row.Buttons = append(row.Buttons, next)
 	}
 	kb := nb.Keyboard{Content: &nb.KeyboardContent{}}
@@ -214,6 +284,29 @@ func adminListKeyboard(page, totalPages int) nb.Keyboard {
 		kb.Content.Rows = append(kb.Content.Rows, row)
 	}
 	return kb
+}
+
+// myFeedbackSummaryRunes 是「我的反馈」列表里每条问题摘要的最大字符数。
+// 不输出完整反馈正文：长内容截断加省略号，多行内容折叠成单行摘要。
+const myFeedbackSummaryRunes = 24
+
+// feedbackSummary 生成紧凑的问题摘要：折叠所有空白/换行、清洗 Markdown 特殊
+// 字符并截断到 maxRunes 个字符（超出加省略号）。仅用于列表摘要展示，
+// 不改数据库里的完整内容。
+func feedbackSummary(content string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = myFeedbackSummaryRunes
+	}
+	s := collapseSpaces(sanitizeForMarkdown(strings.TrimSpace(content)))
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func collapseSpaces(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func myFeedbackText(rows []feedbackRow) string {
@@ -225,7 +318,7 @@ func myFeedbackText(rows []feedbackRow) string {
 	for _, f := range rows {
 		fmt.Fprintf(&b, "**#%d · %s**（%s）\n%s\n\n",
 			f.ID, statusLabel(f.Status), formatTime(f.UpdatedAt),
-			truncateRunes(sanitizeForMarkdown(strings.TrimSpace(f.Content)), 80))
+			feedbackSummary(f.Content, myFeedbackSummaryRunes))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

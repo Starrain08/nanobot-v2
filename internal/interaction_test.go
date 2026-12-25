@@ -190,3 +190,57 @@ func TestEventReplyNeedsNoMsgID(t *testing.T) {
 
 // nbEventReply 是 EventReplySegment 的测试别名，避免和 message 包名冲突。
 func nbEventReply(id string) message.Segment { return EventReplySegment(id) }
+
+// 同步 ACK 钩子：插件在事件分发前决定非默认 code（如无权限）时，基座必须只发
+// 该 code，且不再安排延迟 120ms 的自动 code=0（避免假“操作成功”）。
+func TestInteractionAckHookOverridesAutoOK(t *testing.T) {
+	b, fp := newTestBot(t)
+	const prefix = "test-hook:"
+	RegisterInteractionAckHook(func(info InteractionAckInfo) (int, bool) {
+		if strings.HasPrefix(info.Data, prefix) {
+			return InteractionAdminOnly, true
+		}
+		return 0, false
+	})
+	raw, _ := json.Marshal(map[string]interface{}{
+		"id": "EVT_INT_HOOK", "op": 0, "s": 1, "t": "INTERACTION_CREATE",
+		"d": map[string]interface{}{
+			"id":                  "int-hook-custom-code",
+			"type":                11,
+			"scene":               "group",
+			"chat_type":           1,
+			"group_openid":        "G_INT_HOOK",
+			"group_member_openid": "U_INT_HOOK",
+			"timestamp":           "2026-11-29T20:00:00+08:00",
+			"data": map[string]interface{}{
+				"type": 11,
+				"resolved": map[string]interface{}{
+					"button_data": prefix + "deny", "button_id": "hook-btn",
+				},
+			},
+		},
+	})
+	if err := b.Feed(raw); err != nil {
+		t.Fatalf("feed: %v", err)
+	}
+	select {
+	case rec := <-fp.Acked:
+		var body struct {
+			Code int `json:"code"`
+		}
+		if err := json.Unmarshal(rec.Body, &body); err != nil {
+			t.Fatalf("body: %v", err)
+		}
+		if body.Code != InteractionAdminOnly {
+			t.Fatalf("hook ack code = %d, want %d (%s)", body.Code, InteractionAdminOnly, rec.Body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("hook custom ack not sent")
+	}
+	// 等待超过默认自动 ACK 的 120ms，确认不会补发 code=0。
+	select {
+	case rec := <-fp.Acked:
+		t.Fatalf("unexpected second ack after hook override: %s", rec.Body)
+	case <-time.After(350 * time.Millisecond):
+	}
+}

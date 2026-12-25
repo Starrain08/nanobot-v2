@@ -67,8 +67,8 @@ func sendCollectorTicket(bot *nb.Bot, groupOID string, fb *feedbackRow) error {
 	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
 	defer cancel()
 	_, err := bot.SendGroup(ctx, groupOID, message.Message{
-		nb.MarkdownSegment(feedbackCardMarkdown(fb)),
-		nb.KeyboardSegment(adminTicketKeyboard(fb.ID)),
+		nb.MarkdownSegment(feedbackCardMarkdownForGroup(fb)),
+		nb.KeyboardSegment(adminTicketKeyboard(bot, fb.ID)),
 	})
 	return err
 }

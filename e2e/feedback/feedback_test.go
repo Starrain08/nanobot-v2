@@ -251,15 +251,22 @@ func TestFeedbackSubmitNotifyAndAdminDetail(t *testing.T) {
 		t.Fatalf("管理员通知没走私聊: path=%s", adminMsg.Path)
 	}
 
-	// 管理员查看详情：卡片里 group/user openid 都是原始 openid，不是哈希数字 ID。
+	// 管理员在群里查看详情：群内消息对所有成员可见，openid 必须脱敏；
+	// 完整原始 openid 只在私聊超管详情里显示（见 TestFeedbackAdminPrivateCommands）。
 	h.feed("G_A", "U_ADMIN_", "admin", fmt.Sprintf("反馈详情 %d", id))
 	detail, ok := h.waitFor(fmt.Sprintf("反馈 #%d · 待处理", id), 3*time.Second)
 	if !ok {
 		t.Fatal("管理员查看详情失败")
 	}
 	md := detail.Text()
-	if !strings.Contains(md, h.gid("G_A")) || !strings.Contains(md, h.uid("U_A")) {
-		t.Fatalf("详情里没有保存原始 openid: %s", md)
+	if strings.Contains(md, h.gid("G_A")) || strings.Contains(md, h.uid("U_A")) {
+		t.Fatalf("群内详情不应暴露原始 openid: %s", md)
+	}
+	if !strings.Contains(md, "**用户**：`") || !strings.Contains(md, "**群**：`") || !strings.Contains(md, "…") {
+		t.Fatalf("群内详情缺少脱敏 openid 展示或私聊提示: %s", md)
+	}
+	if !strings.Contains(md, "完整详情与附图请超管私聊机器人发送") {
+		t.Fatalf("群内详情缺少私聊查看完整信息提示: %s", md)
 	}
 }
 
@@ -653,5 +660,104 @@ func TestFeedbackAdminPrivateCommands(t *testing.T) {
 		t.Fatal("私聊反馈详情没有回复")
 	} else if !strings.Contains(d.Text(), h.uid("U_PRIV")) || !strings.Contains(d.Path, "/v2/users/") {
 		t.Fatalf("私聊详情异常: path=%s text=%s", d.Path, d.Text())
+	}
+}
+
+// 我的反馈只展示问题摘要，不列出完整反馈正文；文本指令与 fb:mine 按钮一致。
+func TestFeedbackMyListShowsSummaryOnly(t *testing.T) {
+	h := newFBHarness(t)
+	full := "第一行问题描述：签到图片加载失败\n第二行详细日志：重启机器人无效，换网络无效，清理缓存也无效，这里是完整的反馈正文不应该全部展示 TAIL_SECRET_MARKER"
+	id := h.submit("G_SUM", "U_SUM", full)
+	h.feed("G_SUM", "U_SUM", "member", "我的反馈")
+	my, ok := h.waitFor("我的反馈（最近", 3*time.Second)
+	if !ok {
+		t.Fatal("我的反馈没有回复")
+	}
+	text := my.Text()
+	if !strings.Contains(text, fmt.Sprintf("#%d", id)) {
+		t.Fatalf("摘要里缺少反馈编号 #%d: %s", id, text)
+	}
+	if strings.Contains(text, "TAIL_SECRET_MARKER") || strings.Contains(text, "重启机器人无效") {
+		t.Fatalf("我的反馈不应列出完整正文: %s", text)
+	}
+	if !strings.Contains(text, "…") || !strings.Contains(text, "第一行问题描述") {
+		t.Fatalf("我的反馈应展示截断摘要: %s", text)
+	}
+	// 多行正文应折叠为单行摘要，不在列表里原样展开。
+	if strings.Contains(text, "签到图片加载失败\n第二行") {
+		t.Fatalf("摘要没有折叠换行: %q", text)
+	}
+
+	// fb:mine 按钮回调走同一个 myFeedbackText 摘要逻辑。
+	h.click("G_SUM", "U_SUM", "fb:mine:0", "g")
+	mine, ok := h.waitFor("我的反馈（最近", 3*time.Second)
+	if !ok {
+		t.Fatal("我的反馈按钮没有回复")
+	}
+	btnText := mine.Text()
+	if !strings.Contains(btnText, fmt.Sprintf("#%d", id)) || !strings.Contains(btnText, "…") {
+		t.Fatalf("我的反馈按钮没有显示摘要: %s", btnText)
+	}
+	if strings.Contains(btnText, "TAIL_SECRET_MARKER") || strings.Contains(btnText, "重启机器人无效") {
+		t.Fatalf("我的反馈按钮不应列出完整正文: %s", btnText)
+	}
+}
+
+// 管理员工单按钮必须使用客户端 Type=0 白名单（全部 super_openids），
+// 不能像之前那样是 Type=2 所有人可点；列表按钮与此共用 adminButtonPermission。
+func TestFeedbackAdminButtonsUseSuperOpenIDWhitelist(t *testing.T) {
+	h := newFBHarness(t)
+	id := h.submit("G_PERM", "U_PERM", "管理员按钮自定义权限白名单测试内容")
+	h.feed("G_PERM", "U_ADMIN_", "admin", fmt.Sprintf("反馈详情 %d", id))
+	detail, ok := h.waitFor(fmt.Sprintf("反馈 #%d · 待处理", id), 3*time.Second)
+	if !ok {
+		t.Fatal("管理员查看详情失败")
+	}
+	rawKB, err := json.Marshal(detail.Raw["keyboard"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kb struct {
+		Content struct {
+			Rows []struct {
+				Buttons []struct {
+					Action struct {
+						Type       int `json:"type"`
+						Permission struct {
+							Type    int      `json:"type"`
+							Specify []string `json:"specify_user_ids"`
+						} `json:"permission"`
+					} `json:"action"`
+				} `json:"buttons"`
+			} `json:"rows"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(rawKB, &kb); err != nil {
+		t.Fatalf("decode keyboard: %v raw=%s", err, rawKB)
+	}
+	if len(kb.Content.Rows) == 0 {
+		t.Fatalf("详情卡片没有键盘: %s", rawKB)
+	}
+	wantAdmins := []string{h.uid("U_ADMIN_"), h.uid("U_ADMIN2_")}
+	buttons := 0
+	for _, row := range kb.Content.Rows {
+		for _, btn := range row.Buttons {
+			buttons++
+			perm := btn.Action.Permission
+			if perm.Type != 0 {
+				t.Fatalf("管理按钮权限应为 Type=0，实际 type=%d raw=%s", perm.Type, rawKB)
+			}
+			if len(perm.Specify) != len(wantAdmins) {
+				t.Fatalf("管理按钮 specify_user_ids=%v，want %v", perm.Specify, wantAdmins)
+			}
+			for i := range wantAdmins {
+				if perm.Specify[i] != wantAdmins[i] {
+					t.Fatalf("管理按钮 specify_user_ids=%v，want %v", perm.Specify, wantAdmins)
+				}
+			}
+		}
+	}
+	if buttons != 5 {
+		t.Fatalf("工单卡片应有 5 个管理按钮，实际 %d: %s", buttons, rawKB)
 	}
 }

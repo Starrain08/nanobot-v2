@@ -84,6 +84,9 @@ func init() {
 		SetBlock(true).FirstPriority().Handle(handleAdminCommand)
 
 	// ---------- 按钮回调 ----------
+	// 先向基座同步登记 ACK 决策：fb: 管理按钮的非超管点击在 emit 前直接
+	// 决定回 InteractionNoPerm，避免基座自动 code=0 抢先导致客户端假成功。
+	nb.RegisterInteractionAckHook(feedbackAckHook)
 	adminEngine.OnNotice().SetBlock(false).Handle(handleInteraction)
 
 	// ---------- 群消息监听：有待发通知的群，等 3 秒后补发 ----------
@@ -414,7 +417,7 @@ func handleAdminCommand(ctx *zero.Ctx) {
 		if len(m) > 1 && m[1] != "" {
 			page, _ = strconv.Atoi(m[1])
 		}
-		text, kb, ok := adminListPage(appID, page)
+		text, kb, ok := adminListPage(bot, appID, page)
 		if !ok {
 			replyText(ctx, text)
 			return
@@ -424,7 +427,7 @@ func handleAdminCommand(ctx *zero.Ctx) {
 	}
 	if m := adminDetailRE.FindStringSubmatch(plain); m != nil {
 		id, _ := strconv.ParseInt(m[1], 10, 64)
-		sendAdminDetail(ctx, appID, id)
+		sendAdminDetail(ctx, bot, appID, id)
 		return
 	}
 	if m := adminDoingRE.FindStringSubmatch(plain); m != nil {
@@ -495,7 +498,7 @@ func handleSetCollectGroup(ctx *zero.Ctx, bot *nb.Bot, appID, action string) {
 				replyText(ctx, "设置反馈收集群失败："+err.Error())
 				return
 			}
-			replyText(ctx, fmt.Sprintf("反馈工单收集群已设置为当前群。\n之后各群提交的新反馈会以工单卡片汇总发送到本群（不再私聊通知超管）。\n当前收集群：`%s`", groupOID))
+			replyText(ctx, fmt.Sprintf("反馈工单收集群已设置为当前群。\n之后各群提交的新反馈会以工单卡片汇总发送到本群（不再私聊通知超管）。\n注意：收集群内所有成员都能看到新工单卡片内容（openid 已脱敏，完整详情与附图请超管私聊机器人查看）。\n当前收集群：`%s`", groupOID))
 			return
 		}
 		cur, err := collectGroupOpenID(appID)
@@ -526,18 +529,20 @@ func sendAdminList(ctx *zero.Ctx, text string, kb nb.Keyboard) {
 	ctx.SendChain(message.Text(text + "\n\n（翻页请发送：反馈列表 <页码>）"))
 }
 
-func sendAdminDetail(ctx *zero.Ctx, appID string, id int64) {
+func sendAdminDetail(ctx *zero.Ctx, bot *nb.Bot, appID string, id int64) {
 	fb, err := getFeedback(id, appID)
 	if err != nil {
 		replyText(ctx, fmt.Sprintf("反馈 #%d 不存在。", id))
 		return
 	}
 	if ctx.Event.GroupID != 0 {
-		ctx.SendChain(nb.MarkdownSegment(feedbackCardMarkdown(fb)), nb.KeyboardSegment(adminTicketKeyboard(id)))
-	} else {
-		// 私聊不保证支持键盘，只发完整工单卡片文字（含当前状态/处理人/原始 openid）。
-		ctx.SendChain(nb.MarkdownSegment(feedbackCardMarkdown(fb)))
+		// 群内任何成员都能看到这条消息：工单卡片 openid 脱敏，且不直接广播附图。
+		// 超管可私聊机器人发送「反馈详情 编号」查看完整信息与图片。
+		ctx.SendChain(nb.MarkdownSegment(feedbackCardMarkdownForGroup(fb)), nb.KeyboardSegment(adminTicketKeyboard(bot, id)))
+		return
 	}
+	// 私聊只面向超管：保留完整工单卡片（原始 openid）与附图。
+	ctx.SendChain(nb.MarkdownSegment(feedbackCardMarkdown(fb)))
 	for _, p := range imagePaths(fb.Images) {
 		data, err := os.ReadFile(p)
 		if err != nil || len(data) == 0 {
@@ -547,7 +552,7 @@ func sendAdminDetail(ctx *zero.Ctx, appID string, id int64) {
 	}
 }
 
-func adminListPage(appID string, page int) (string, nb.Keyboard, bool) {
+func adminListPage(bot *nb.Bot, appID string, page int) (string, nb.Keyboard, bool) {
 	all, err := listOpenFeedback(appID)
 	if err != nil {
 		return "查询失败：" + err.Error(), nb.Keyboard{}, false
@@ -570,7 +575,7 @@ func adminListPage(appID string, page int) (string, nb.Keyboard, bool) {
 	}
 	rows := all[start:end]
 	text := adminListText(rows, page, totalPages, len(all))
-	kb := adminListKeyboard(page, totalPages)
+	kb := adminListKeyboard(bot, page, totalPages)
 	return text, kb, true
 }
 
@@ -621,6 +626,35 @@ func adminAction(bot *nb.Bot, appID, adminOID, action string, id int64, note str
 }
 
 // ---------- 按钮回调 ----------
+
+// feedbackAckHook 是基座互动事件的同步 ACK 决策钩子。
+//
+// 只处理 fb: 管理按钮（mine 除外）：点击者不是机器人超管时，在事件 emit
+// 之前就返回 InteractionNoPerm，基座据此直接回应 code=4，不再安排 120ms
+// 后的自动 code=0，彻底消除「普通成员看到操作成功但实际被拒绝」的竞态。
+// 超管点击返回 handled=false，继续走基座正常自动 ACK + 异步执行工单动作。
+func feedbackAckHook(info nb.InteractionAckInfo) (int, bool) {
+	if !strings.HasPrefix(info.Data, "fb:") {
+		return 0, false
+	}
+	parts := strings.SplitN(strings.TrimPrefix(info.Data, "fb:"), ":", 2)
+	if len(parts) != 2 {
+		return 0, false
+	}
+	if parts[0] == "mine" {
+		return 0, false // 群友自己的反馈列表，任何人本人可查
+	}
+	bot, ok := nb.BotOf(info.SelfID)
+	if !ok {
+		return 0, false
+	}
+	for _, su := range bot.SuperUserIDs() {
+		if su == info.UserID {
+			return 0, false
+		}
+	}
+	return nb.InteractionNoPerm, true
+}
 
 func handleInteraction(ctx *zero.Ctx) {
 	if ctx.Event.NoticeType != "interaction" {
@@ -685,7 +719,7 @@ func handleInteraction(ctx *zero.Ctx) {
 		if page <= 0 {
 			page = 1
 		}
-		text, kb, ok := adminListPage(appID, page)
+		text, kb, ok := adminListPage(bot, appID, page)
 		if !ok {
 			replyEventMarkdown(ctx, outerID, text, nil)
 			return
@@ -698,8 +732,12 @@ func handleInteraction(ctx *zero.Ctx) {
 			replyEventText(ctx, outerID, fmt.Sprintf("反馈 #%d 不存在。", id))
 			return
 		}
-		kb := adminTicketKeyboard(id)
-		replyEventMarkdown(ctx, outerID, feedbackCardMarkdown(fb), &kb)
+		kb := adminTicketKeyboard(bot, id)
+		card := feedbackCardMarkdown(fb)
+		if ctx.Event.GroupID != 0 {
+			card = feedbackCardMarkdownForGroup(fb)
+		}
+		replyEventMarkdown(ctx, outerID, card, &kb)
 	default:
 		replyEventText(ctx, outerID, "未知的反馈操作。")
 	}

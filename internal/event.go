@@ -677,16 +677,38 @@ func (b *Bot) onInteraction(p *Payload) {
 	// 只有 type=11（消息按钮）/ 12（快捷菜单）需要回应；其它类型（消息反馈、
 	// 清空会话、授权）调了也不会报错，但平台不需要，这里跳过。
 	if typ, ok := interactionTypeOf(p); ok && (typ == 11 || typ == 12) {
-		go func(id string) {
-			// 让出一小段时间：插件若想回"无权限/操作频繁"，通常会在事件分发后
-			// 立刻调用 RespondInteraction；谁先 claim 谁发请求，避免两边抢。
-			time.Sleep(120 * time.Millisecond)
-			cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if err := b.RespondInteraction(cctx, id, InteractionOK); err != nil {
-				b.log.Warnf("interaction %s ack: %v", id, err)
-			}
-		}(ev.ID)
+		ackInfo := InteractionAckInfo{
+			SelfID: b.selfID, GroupID: gid, UserID: uid,
+			GroupOpenID: ev.GroupOpenID,
+			ButtonID:    ev.Data.Resolved.ButtonID, Data: ev.Data.Resolved.ButtonData,
+		}
+		if ev.GroupMemberOpenID != "" {
+			ackInfo.UserOpenID = ev.GroupMemberOpenID
+		} else {
+			ackInfo.UserOpenID = ev.UserOpenID
+		}
+		if code, handled := interactionAckDecision(ackInfo); handled {
+			// 插件在 emit 前已同步给出非默认 ACK code（例如无权限 code=4）：
+			// 由基座直接发送该 code，不再安排下面的自动 code=0。
+			go func(id string, ackCode int) {
+				cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := b.RespondInteraction(cctx, id, ackCode); err != nil {
+					b.log.Warnf("interaction %s custom ack(%d): %v", id, ackCode, err)
+				}
+			}(ev.ID, code)
+		} else {
+			go func(id string) {
+				// 让出一小段时间：插件若想回"无权限/操作频繁"，通常会在事件分发后
+				// 立刻调用 RespondInteraction；谁先 claim 谁发请求，避免两边抢。
+				time.Sleep(120 * time.Millisecond)
+				cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := b.RespondInteraction(cctx, id, InteractionOK); err != nil {
+					b.log.Warnf("interaction %s ack: %v", id, err)
+				}
+			}(ev.ID)
+		}
 	}
 
 	b.emit(map[string]interface{}{

@@ -59,6 +59,55 @@ const (
 	InteractionAdminOnly = 5 // 仅管理员可操作
 )
 
+// InteractionAckInfo describes one button interaction passed to synchronous
+// ACK decision hooks. Hooks run in the gateway event goroutine before the event
+// is emitted and before the default automatic ACK is scheduled.
+type InteractionAckInfo struct {
+	SelfID      int64
+	GroupID     int64
+	UserID      int64
+	UserOpenID  string
+	GroupOpenID string
+	ButtonID    string
+	Data        string
+}
+
+// InteractionAckHook may decide the ACK code for an interaction synchronously.
+// Returning handled=true means the base sends code and does NOT schedule the
+// default code=0 automatic ACK. Returning handled=false leaves the normal
+// auto-ACK / plugin RespondInteraction flow unchanged.
+type InteractionAckHook func(info InteractionAckInfo) (code int, handled bool)
+
+var interactionAckHooks struct {
+	sync.RWMutex
+	fns []InteractionAckHook
+}
+
+// RegisterInteractionAckHook registers a synchronous ACK decision hook.
+// Hooks are tried in registration order; the first handled result wins.
+// It is intended for infrastructure plugins that must return a non-OK code
+// (for example "no permission") without racing the default 120ms auto-ACK.
+func RegisterInteractionAckHook(fn InteractionAckHook) {
+	if fn == nil {
+		return
+	}
+	interactionAckHooks.Lock()
+	interactionAckHooks.fns = append(interactionAckHooks.fns, fn)
+	interactionAckHooks.Unlock()
+}
+
+func interactionAckDecision(info InteractionAckInfo) (code int, handled bool) {
+	interactionAckHooks.RLock()
+	fns := append([]InteractionAckHook(nil), interactionAckHooks.fns...)
+	interactionAckHooks.RUnlock()
+	for _, fn := range fns {
+		if c, ok := fn(info); ok {
+			return c, true
+		}
+	}
+	return 0, false
+}
+
 // interactionAcks 记录已经回应过的 interaction_id。
 //
 // 平台规定同一个 interaction_id 只能回应一次，重复调用会返回错误；
