@@ -38,6 +38,13 @@ func TestReminderRejectedWithoutProactive(t *testing.T) {
 	if !strings.Contains(got, "主动发消息") {
 		t.Fatalf("没允许主动消息却没拒绝: %q", got)
 	}
+	// 现在由 guard 统一前置门控拦截（不再进入 manager 的定时提醒 handler）。
+	if !strings.Contains(got, "该功能依赖主动消息") || !strings.Contains(got, "允许主动发送") {
+		t.Fatalf("应被 guard 主动消息门控拦截，实际: %q", got)
+	}
+	if strings.Contains(got, "记住了") {
+		t.Fatalf("被 guard 拦截后不应继续进入 manager: %q", got)
+	}
 }
 
 func TestWelcomeSkippedWithoutProactive(t *testing.T) {

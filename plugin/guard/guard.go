@@ -22,12 +22,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
+	"github.com/sirupsen/logrus"
 )
 
 // engine 是独立引擎：这是基础设施而不是普通插件，不需要进 /插件列表，
@@ -41,6 +44,10 @@ var (
 	recvMu       sync.Mutex
 	recvPatterns []string
 	recvMatcher  atomic.Pointer[regexp.Regexp]
+
+	proactiveMu       sync.Mutex
+	proactivePatterns []string
+	proactiveMatcher  atomic.Pointer[regexp.Regexp]
 )
 
 // RequireFullMemberList 声明"这个命令需要枚举全群成员"。
@@ -64,6 +71,79 @@ func RequireRecvAll(pattern ...string) {
 	defer recvMu.Unlock()
 	recvPatterns = append(recvPatterns, pattern...)
 	recvMatcher.Store(regexp.MustCompile(strings.Join(recvPatterns, "|")))
+}
+
+// RequireProactive 声明"这个命令依赖群允许机器人主动发消息"。
+//
+// QQ 群主在机器人资料页没有打开「允许主动发送」时，依赖主动推送的功能
+// （定时提醒、入群/退群事件通知、入群验证题面等）无法工作。登记后 guard
+// 会在所有 control 插件之前检查当前群的 allow_proactive_msg：
+//   - 已确认允许：放行给目标插件；
+//   - 未允许 / 查询失败：统一回复开启指引并拦截，避免插件执行到一半才失败。
+//
+// 参数与 RequireRecvAll 一样是匹配纯文本（已剥离 @ 段和前导 /）的正则，
+// 调用方自行加 ^ $。事件驱动（不是消息命令）的主动发送由插件在 handler 内
+// 调用 ProactiveAllowed 自查。
+func RequireProactive(pattern ...string) {
+	proactiveMu.Lock()
+	defer proactiveMu.Unlock()
+	proactivePatterns = append(proactivePatterns, pattern...)
+	proactiveMatcher.Store(regexp.MustCompile(strings.Join(proactivePatterns, "|")))
+}
+
+// RequiresProactive 判断一条消息是否落在"需要主动消息"的命令里。
+func RequiresProactive(msg string) bool {
+	re := proactiveMatcher.Load()
+	return re != nil && re.MatchString(strings.TrimSpace(msg))
+}
+
+// ProactiveGuardedPatterns 返回已登记的主动消息门控正则（诊断用）。
+func ProactiveGuardedPatterns() []string {
+	proactiveMu.Lock()
+	defer proactiveMu.Unlock()
+	return append([]string(nil), proactivePatterns...)
+}
+
+// proactiveGrant 查询当前群是否允许机器人主动发消息。
+// 先查基座缓存，缓存未授权时调用 bot_state 向平台确认；返回 known=false 表示
+// 查询失败/拿不到群信息，调用方应按未授权处理（fail-closed）。
+func proactiveGrant(ctx *zero.Ctx) (allowed bool, known bool) {
+	if ctx == nil || ctx.Event == nil {
+		return false, false
+	}
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok {
+		return false, false
+	}
+	gid := ctx.Event.GroupID
+	if gid == 0 {
+		return false, false
+	}
+	oid, ok := bot.IDs().OID(gid)
+	if !ok {
+		return false, false
+	}
+	if bot.Caps().Proactive(nb.SceneGroup, oid) {
+		return true, true
+	}
+	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, err := bot.BotState(c, oid)
+	if err != nil {
+		logrus.Warnf("[guard] 查询 bot_state 主动消息权限失败（gid=%d）: %v", gid, err)
+		return false, false
+	}
+	if st == nil {
+		return false, false
+	}
+	return st.AllowProactiveMsg, true
+}
+
+// ProactiveAllowed 检查当前群是否允许机器人主动发消息（缓存优先，再问 bot_state）。
+// 供事件驱动发送（入群/退群通知、定时器、按钮刷新等）的插件复用，查询失败 fail-closed。
+func ProactiveAllowed(ctx *zero.Ctx) bool {
+	allowed, _ := proactiveGrant(ctx)
+	return allowed
 }
 
 // RequiresRecvAll 判断一条消息是否落在"需要全量消息"的命令里。
@@ -107,13 +187,30 @@ const (
 	statusOn          = "已开启"
 	statusOff         = "已关闭"
 	statusUnknown     = "尚未确认"
+
+	hintProactive = "当前群未允许机器人主动发消息，该功能依赖主动消息，暂时无法使用。\n\n" +
+		"入群/退群事件不能被动回复，定时提醒也需要到点主动推送。\n" +
+		"请群主在机器人资料页 → 设置 中打开「允许主动发送」后再试。"
 )
 
 func init() {
+	// 第一道闸：主动消息能力检查。
+	// 依赖主动推送/事件外发送的命令先在这里拦下，避免目标插件执行到一半失败。
+	engine.On("message", zero.OnlyGroup, func(ctx *zero.Ctx) bool {
+		if !RequiresProactive(textutil.Plain(ctx)) {
+			return false
+		}
+		if ProactiveAllowed(ctx) {
+			return false
+		}
+		ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(hintProactive))
+		return true
+	}).SetBlock(true).FirstPriority().Handle(func(ctx *zero.Ctx) {})
+
 	// 规则里做检查：能力足够时返回 false → 本插件不参与，事件继续传给后面的插件；
 	// 不足时发提示并返回 true，配合 SetBlock 把后续插件挡掉。
 	engine.On("message", zero.OnlyGroup, func(ctx *zero.Ctx) bool {
-		if !RequiresFullMemberList(ctx.MessageString()) {
+		if !RequiresFullMemberList(textutil.Plain(ctx)) {
 			return false
 		}
 		bot, ok := nb.BotOf(ctx.Event.SelfID)
@@ -170,12 +267,23 @@ func init() {
 				recvText = "未开启（" + setting + "）"
 			}
 		}
+		proactive, proactiveKnown := proactiveGrant(ctx)
+		proactiveText := statusUnknown
+		if proactiveKnown {
+			if proactive {
+				proactiveText = statusOn
+			} else {
+				proactiveText = statusOff
+			}
+		}
 		ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(
 			"群成员能力检查\n",
 			"· 群成员列表：", memberText, "\n",
-			"· 接收消息范围：", recvText, "\n",
+			"· 接收全量消息：", recvText, "\n",
+			"· 主动消息：", proactiveText, "\n",
 			"· 管理员权限：", adminPermText(bot, gid), "\n\n",
-			"任意一项可用时，需要枚举群成员的指令均可正常使用。",
+			"任意一项可用时，需要枚举群成员的指令均可正常使用。\n",
+			"需要主动消息的功能（定时提醒、真实入群欢迎/告别、入群验证）不受前两项影响，必须开启「允许主动发送」。",
 		))
 	})
 }

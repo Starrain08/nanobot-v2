@@ -82,7 +82,7 @@ func TestCapabilityCheckCommand(t *testing.T) {
 	u1 := "U_GD4_" + suffix
 
 	got := h.say(t, group, u1, "能力检查", 20*time.Second)
-	if !strings.Contains(got, "群成员列表") || !strings.Contains(got, "接收全量消息") {
+	if !strings.Contains(got, "群成员列表") || !strings.Contains(got, "接收全量消息") || !strings.Contains(got, "主动消息") {
 		t.Fatalf("能力检查输出不对: %q", got)
 	}
 	if !strings.Contains(got, "不可用") {

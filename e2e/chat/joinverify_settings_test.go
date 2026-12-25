@@ -123,3 +123,24 @@ func TestJoinVerifyJoinMuteAndUnmuteOnGiveUp(t *testing.T) {
 func utilEvt(prefix string) string {
 	return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
 }
+
+// 未开启主动消息时，guard 在进入 joinverify handler 之前就拦截开启/测试命令；
+// 关闭和状态查询不依赖主动消息，不应被门控。
+func TestJoinVerifyEnableBlockedByGuardProactive(t *testing.T) {
+	h := newHarness(t)
+	h.fp.DenyProactive = true
+	const group = "G_JV_PROACTIVE_GATE"
+
+	got := h.sayAs(t, group, "U_JV_GATE_ADM", "admin", "/开启入群验证", 5*time.Second)
+	if !strings.Contains(got, "该功能依赖主动消息") || !strings.Contains(got, "允许主动发送") {
+		t.Fatalf("应由 guard 主动消息门控拦截并给出开启提示，实际: %q", got)
+	}
+	if strings.Contains(got, "入群验证已开启") {
+		t.Fatalf("被拦截后不应开启验证: %q", got)
+	}
+
+	status := h.sayAs(t, group, "U_JV_GATE_ADM", "admin", "/入群验证状态", 5*time.Second)
+	if !strings.Contains(status, "入群验证：关闭") {
+		t.Fatalf("开启被拦截后状态仍应为关闭，实际: %q", status)
+	}
+}

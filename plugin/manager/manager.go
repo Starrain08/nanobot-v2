@@ -75,6 +75,12 @@ func init() { // 插件主体
 	// 需要先看到群里全部消息才能拿到被引用消息的真实 message_id。
 	// 接入 guard 前置检查：未开启全量消息时统一提示，不让撤回逻辑误执行。
 	guard.RequireRecvAll(`撤回\s*\[引用`)
+	// 定时提醒到点属于主动推送：创建阶段先由 guard 统一检查群主动消息权限，
+	// 不允许时直接提示开启指引并拦截，不再进入下方 handler。
+	guard.RequireProactive(
+		`^在(.{1,2})月(.{1,3}日|每?周.?)的(.{1,3})点(.{1,3})分时(用.+)?提醒大家(.*)`,
+		`^在"(.*)"时(用.+)?提醒大家(.*)`,
+	)
 
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
 		DisableOnDefault:  false,
@@ -248,7 +254,7 @@ func init() { // 插件主体
 			}
 			// 提醒是若干分钟后主动推送，需要群允许机器人主动消息；
 			// 否则到点会静默失败（平台 40034105 / 40034027）。
-			if !proactiveAllowed(ctx) {
+			if !guard.ProactiveAllowed(ctx) {
 				ctx.SendChain(message.Reply(ctx.Event.MessageID),
 					message.Text("本群未允许机器人主动发消息，定时提醒到点将发不出去。\n"+
 						"请群主在机器人资料页 → 设置 中打开「允许主动发送」后再设置提醒。"))
@@ -271,7 +277,7 @@ func init() { // 插件主体
 			}
 			// 提醒是若干分钟后主动推送，需要群允许机器人主动消息；
 			// 否则到点会静默失败（平台 40034105 / 40034027）。
-			if !proactiveAllowed(ctx) {
+			if !guard.ProactiveAllowed(ctx) {
 				ctx.SendChain(message.Reply(ctx.Event.MessageID),
 					message.Text("本群未允许机器人主动发消息，定时提醒到点将发不出去。\n"+
 						"请群主在机器人资料页 → 设置 中打开「允许主动发送」后再设置提醒。"))
@@ -384,7 +390,7 @@ func init() { // 插件主体
 				return
 			}
 			if ctx.Event.NoticeType == "group_increase" && ctx.Event.SelfID != ctx.Event.UserID {
-				if !proactiveAllowed(ctx) {
+				if !guard.ProactiveAllowed(ctx) {
 					logrus.Debugln("[manager] 本群未允许主动消息，跳过入群欢迎语")
 					return
 				}
@@ -404,7 +410,7 @@ func init() { // 插件主体
 				return
 			}
 			if ctx.Event.NoticeType == "group_decrease" {
-				if !proactiveAllowed(ctx) {
+				if !guard.ProactiveAllowed(ctx) {
 					logrus.Debugln("[manager] 本群未允许主动消息，跳过退群提醒")
 					return
 				}
@@ -562,32 +568,9 @@ func sendWelcome(ctx *zero.Ctx, tpl string) {
 	ctx.SendGroupMessage(ctx.Event.GroupID, nb.MarkdownSegment(text))
 }
 
-// proactiveAllowed 检查本群是否允许机器人主动发消息（缓存优先，必要时问 bot_state）。
-//
-// 定时提醒、入群欢迎/退群提醒都属于"事件之外的时间点主动推送"，
-// 没有这个权限就只能静默失败，所以提前拦下来并提示。
-func proactiveAllowed(ctx *zero.Ctx) bool {
-	bot, ok := nb.BotOf(ctx.Event.SelfID)
-	if !ok {
-		return false
-	}
-	gid := ctx.Event.GroupID
-	oid, ok := bot.IDs().OID(gid)
-	if !ok {
-		return false
-	}
-	if bot.Caps().Proactive(nb.SceneGroup, oid) {
-		return true
-	}
-	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	st, err := bot.BotState(c, oid)
-	if err != nil {
-		logrus.Warnf("[manager] 查询 bot_state 失败（gid=%d）: %v", gid, err)
-		return false
-	}
-	return st.AllowProactiveMsg
-}
+// 主动消息能力检查统一走 guard.ProactiveAllowed（缓存优先，再问 bot_state）。
+// 定时提醒创建由 guard.RequireProactive 在入口前置门控；真实入群欢迎/退群提醒
+// 属于事件驱动发送，在 handler 内调用 guard.ProactiveAllowed 判断后跳过或发送。
 
 // quotedSegment 返回基座追加的结构化引用段（引用解析结果）。
 func quotedSegment(ctx *zero.Ctx) *message.Segment {

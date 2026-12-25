@@ -115,7 +115,7 @@ go run ./cmd/nanobot -config bots.yaml          # 多机器人 / Webhook
 
 | 插件 | 来源 | 主要命令 |
 |---|---|---|
-| `guard` | 自研 | 前置能力检查（命令由插件用 `guard.RequireFullMemberList` 声明）；`能力检查` 查看状态 |
+| `guard` | 自研 | 前置能力检查（`guard.RequireFullMemberList` 群成员列表、`guard.RequireRecvAll` 全量消息、`guard.RequireProactive` 主动消息）；`能力检查` 查看状态 |
 | `buckshot` | 上游移植 | 恶魔轮盘.创建游戏 / 加入游戏 / 开始游戏 / 对战信息 / 道具说明 / 结束游戏；禁言设置（管理员） |
 | `manage` | 自研 | `/插件列表` `/服务列表` `/插件状态` `/我的ID` `/用法 服务` `/启用 插件` `/禁用 插件` `/还原 插件` |
 | `feedback` | 自研 | `反馈 内容` `反馈补充 编号 内容` `我的反馈`；管理员（`super_openids`）：`反馈列表` `反馈详情` `反馈处理` `反馈修复` `反馈关闭` `反馈追问`（带按钮）、`设置反馈收集群 [查看|关闭]` |
@@ -283,6 +283,27 @@ guard.RequireFullMemberList(`^娶群友\s*$`)
 - **两条都不可用 → 回复提示并阻断**，避免 qqwife 回一句让人摸不着头脑的"群里没有单身了"。
 
 成员列表权限探测结果按群缓存 10 分钟，不会每条指令都打接口。
+
+### 主动消息能力门控
+
+需要机器人主动发消息的功能（群管定时提醒、入群验证等）在群主未打开「允许主动发送」时无法工作。
+`plugin/guard` 现在提供第三道前置门控，统一复用 `bot_state.allow_proactive_msg` 检查（缓存优先，查询失败按未授权处理）：
+
+```go
+// 在你的插件 init() 里声明依赖主动消息的命令（纯文本正则，已剥离 @ 前缀和前导 /）
+guard.RequireProactive(`^开启入群验证$`, `^在.*提醒大家`)
+
+// 事件驱动（入群/退群、定时器、按钮回调）的发送处由插件自行检查：
+if !guard.ProactiveAllowed(ctx) {
+    // 跳过或提示，不向平台发起必然失败的主动请求
+}
+```
+
+- `RequireProactive` 登记的命令在进入目标 control 插件前由 guard 检查；当前群未允许主动消息（或 `bot_state` 查询失败）时，统一回复提示并阻断；
+- `ProactiveAllowed(ctx)` 供事件驱动发送的插件复用，当前群允许主动消息时返回 `true`，否则返回 `false`；
+- `能力检查` 会同时显示群成员列表、接收全量消息、主动消息、管理员权限四类状态；
+- 当前已接入：`manager`（定时提醒创建命令登记为 `RequireProactive`；真实入群欢迎/退群提醒在 handler 内用 `ProactiveAllowed` 判断）、`joinverify`（开启/测试命令登记为 `RequireProactive`；入群/退群/超时/按钮刷新等事件路径在 `sendChallenge`、`sendText` 内用 `ProactiveAllowed` 检查）；
+- `feedback` 的异步通知仍按其自身设计尝试主动发送并回退/排队，不登记为消息命令门控（提交反馈本身被动回执可用）。
 
 ```
 能力检查

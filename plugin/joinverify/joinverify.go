@@ -28,6 +28,7 @@ import (
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
 	"github.com/FloatTech/NanoBot/v2/internal/textutil"
+	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	"github.com/sirupsen/logrus"
 
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
@@ -174,6 +175,10 @@ var p = &plugin{
 
 func init() {
 	p.load()
+	// 入群验证依赖主动消息：入群/退群/超时不支持被动回复，题面和提示只能主动发送。
+	// 需要主动消息的命令先由 guard 统一前置检查；按钮刷新/超时等事件路径仍在
+	// sendChallenge / sendText 内用 guard.ProactiveAllowed 兜底。
+	guard.RequireProactive(`^开启入群验证$`, `^测试入群验证$`, `^入群验证测试$`)
 
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
 		// 插件本身默认开着（否则连 /开启入群验证 都发不出来），
@@ -364,7 +369,7 @@ func (p *plugin) setEnabled(ctx *zero.Ctx, on bool) {
 
 	if on {
 		// 前置检查 1：入群事件不能被动回复，必须允许主动消息。
-		if !proactiveAllowed(ctx, bot, gid) {
+		if !guard.ProactiveAllowed(ctx) {
 			reply(ctx, "无法开启：本群未允许机器人主动发送消息。\n"+
 				"入群/退群事件不支持被动回复（官方 40034027），验证题只能走主动消息。\n"+
 				"请群主在机器人资料页 → 设置 中打开「允许主动发送」，再执行 /开启入群验证。")
@@ -526,7 +531,7 @@ func (p *plugin) sendChallenge(ctx *zero.Ctx, s *session, intro string) bool {
 	gid := s.key.gid
 
 	// 入群事件不支持 event_id 被动回复（会 40034027），只能发主动消息。
-	if !proactiveAllowed(ctx, bot, gid) {
+	if !guard.ProactiveAllowed(ctx) {
 		logrus.Warnf("[joinverify] 本群不允许主动消息，无法发送验证题（gid=%d）", gid)
 		return false
 	}
@@ -840,31 +845,18 @@ func reply(ctx *zero.Ctx, format string, args ...interface{}) {
 }
 
 // sendText 在群里发一段文字（主动消息：入群事件不能被动回复）。
+// 发送前统一走 guard.ProactiveAllowed 前置检查，没开启主动消息时只记日志、
+// 不向平台发起必然失败的主动请求。
 func sendText(ctx *zero.Ctx, text string) {
 	gid := ctx.Event.GroupID
+	if !guard.ProactiveAllowed(ctx) {
+		logrus.Warnf("[joinverify] 本群不允许主动消息，跳过文字消息（gid=%d）", gid)
+		return
+	}
 	if id := ctx.SendGroupMessage(gid, []message.Segment{message.Text(text)}); id == 0 {
 		logrus.Warnf("[joinverify] 文字消息发送失败（gid=%d，可能是本群不允许主动消息）", gid)
 	}
 }
 
-// proactiveAllowed 检查本群是否允许机器人主动发消息。
-//
-// 入群/退群事件不能用 event_id 被动回复（官方 40034027），所以验证题只能走主动消息，
-// 需要群主在机器人资料页打开「允许主动发送」。先查缓存，再问 bot_state。
-func proactiveAllowed(ctx *zero.Ctx, bot *nb.Bot, gid int64) bool {
-	oid, ok := bot.IDs().OID(gid)
-	if !ok {
-		return false
-	}
-	if bot.Caps().Proactive(nb.SceneGroup, oid) {
-		return true
-	}
-	c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	st, err := bot.BotState(c, oid)
-	if err != nil {
-		logrus.Warnf("[joinverify] 查询 bot_state 失败（gid=%d）: %v", gid, err)
-		return false
-	}
-	return st.AllowProactiveMsg
-}
+// 主动消息能力检查统一走 guard.ProactiveAllowed（缓存优先，再问 bot_state）；
+// 题面与文字提示在发送前分别检查，查询失败按未授权处理（fail-closed）。
