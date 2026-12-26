@@ -291,9 +291,10 @@ guard.RequireFullMemberList(`^娶群友\s*$`)
 - 只把**其他群友戳机器人**的事件转成 OneBot 风格的 `notice/notify/poke`（`notice_type=notify`、`sub_type=poke`、`target_id=self_id`），使 `zero.OnlyToMe` 成立；
 - 目标判定：`to.is_you == true`；`GROUP_AT_MESSAGE_CREATE` 下若缺少 `is_you`，按该事件只会因机器人被选中而下发视为戳机器人；
 - 忽略：自己戳自己（`from.id == to.id` / `from.is_you == true`）、戳其他群友（`to.is_you == false`）、`from.bot == true`、以及 C2C 戳一戳；被忽略的戳一戳不会落成空正文消息（避免 chat 的 @ 空正文反应误触发）；
-- 戳一戳事件携带的 `id` 虽然可以作为 `msg_id` 被动回复（实测接口接受），但平台**会在客户端自动在回复前面加上戳人者的 @**（请求体本身不含 @）。因此基座**不为戳一戳建立被动票据**；需要回复的插件使用 `Bot.SendGroupProactiveText` 以纯主动文本发送（不携带 `msg_id`/`event_id`），内容保持纯文本、不会出现多余的 @；
+- 戳一戳事件携带的 `id` 虽然可以作为 `msg_id` 被动回复（实测接口接受），但平台**会在客户端自动在回复前面加上戳人者的 @**（请求体本身不含 @）。因此 chat 优先使用 `Bot.SendGroupProactiveText` 以纯主动文本发送（不携带 `msg_id`/`event_id`），内容保持纯文本、不会出现多余的 @；基座仍为戳一戳建立被动票据，供主动消息不可用时兜底；
 - `chat` 插件恢复上游「戳一戳BOT」反应，使用与上游一致的令牌桶：5 分钟 8 块，优先一次消耗 3 块回复 `请不要戳{bot} >_<`，否则消耗 1 块回复 `喂(#\`O′) 戳{bot} 干嘛！`，耗尽则忽略；
-- chat 的戳一戳回复属于主动消息：要求当前群允许主动消息（`guard.ProactiveAllowed`）；群未允许主动消息时直接跳过回复，绝不回退到会被平台自动加 @ 的被动回复。
+- chat 的戳一戳回复**优先走主动消息**：当前群允许主动消息时用 `SendGroupProactiveText`，回复不带 @；
+- **被动消息作为兜底**：基座仍为戳一戳建立被动票据；群未允许主动消息或主动发送失败时，chat 回退到 `ctx.SendChain` 用戳一戳 `msg_id` 被动回复，功能不依赖主动消息权限也能使用（被动兜底时 QQ 客户端可能按平台行为自动加 @戳人者，请求体正文本身不含 @）。
 
 ### 主动消息能力门控
 

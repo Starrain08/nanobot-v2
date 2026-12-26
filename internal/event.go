@@ -260,9 +260,10 @@ const groupTicketLimit = 50
 // 符合条件的转成 OneBot 风格 notice/notify/poke 事件，target_id=selfID 使
 // ZeroBot 的 zero.OnlyToMe 成立，供 chat 插件恢复"戳一戳BOT"反应。
 //
-// 注意：戳一戳事件自带的 id 虽然可作为 msg_id 被动回复，但实测（2026-12-26）
-// 平台会自动在回复前面加上戳人者 @；因此这里不建立被动票据，chat 的戳一戳
-// 回复改走主动文本发送（SendGroupProactiveText），避免出现多余 @。
+// 注意：戳一戳事件自带的 id 可作为 msg_id 被动回复，但实测（2026-12-26）平台会
+// 自动在被动回复前面加上戳人者 @；因此 chat 优先走主动文本发送
+// （SendGroupProactiveText）避免多余 @。这里仍为戳一戳建立被动票据，作为群未允许
+// 主动消息 / 主动发送失败时的兜底，保证该功能不依赖主动消息也能回复。
 func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 	if ev.GroupOpenID == "" {
 		return
@@ -316,8 +317,12 @@ func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 		}
 	}
 	b.rememberPerson(gid, uid, username, card, role, avatar)
-	// 戳一戳不建立被动票据：实测平台会用该 msg_id 自动 @戳人者。需要回复的
-	// 插件（chat）改用 bot.SendGroupProactiveText 主动发送，内容不带 @。
+	// 建立被动票据作为兜底：chat 优先主动发送（避免平台自动 @）；群未允许主动
+	// 消息或主动发送失败时，回退到 ctx.SendChain 用这张票据被动回复。
+	if !strings.HasPrefix(ev.ID, "INJ_") && ev.ID != "" {
+		b.ids.PutMsg(ev.ID)
+		b.win.Touch(b.selfID, SceneGroup, ev.GroupOpenID, ev.ID, groupTicketLimit, groupPassiveTTL, fromID)
+	}
 	b.log.Infof("收到群戳一戳：group=%s from=%s target=self", ev.GroupOpenID, fromID)
 	b.emit(map[string]interface{}{
 		"post_type":   "notice",

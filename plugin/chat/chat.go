@@ -97,26 +97,16 @@ func init() {
 	// 5 分钟 8 块；一次消耗 3 块时回复"请不要戳"，否则消耗 1 块回复"干嘛"；耗尽则忽略。
 	//
 	// 注意：实测用戳一戳事件的 msg_id 做被动回复时，平台会在客户端自动加上戳人者
-	// 的 @（如「@星雨 请不要戳星雨 >_<」），请求体本身并没有 @ 字符。因此这里不用
-	// ctx.SendChain（它会优先拿被动票据），而是在群允许主动消息时用
-	// SendGroupProactiveText 主动发送，回复内容保持纯文本、不带 @。群未允许主动消息
-	// 时不发送，绝不回退到会带 @ 的被动回复。
+	// 的 @（如「@星雨 请不要戳星雨 >_<」），请求体本身并没有 @ 字符。因此这里优先
+	// 用 SendGroupProactiveText 主动发送，回复内容保持纯文本、不带 @。
+	//
+	// 该功能本质仍属于被动可回复：群未允许主动消息或主动发送失败时，回退到
+	// ctx.SendChain 用基座为戳一戳建立的被动票据兜底，保证没有主动消息权限也能
+	// 正常使用（被动兜底时平台可能自动加 @，这是平台行为）。
 	engine.On("notice/notify/poke", zero.OnlyToMe).SetBlock(false).
 		Handle(func(ctx *zero.Ctx) {
 			if ctx.Event.GroupID == 0 {
 				return // 仅群聊戳一戳
-			}
-			bot, ok := nb.BotOf(ctx.Event.SelfID)
-			if !ok {
-				return
-			}
-			groupOID, ok := bot.IDs().OID(ctx.Event.GroupID)
-			if !ok {
-				return
-			}
-			if !guard.ProactiveAllowed(ctx) {
-				logrus.Debugln("[chat] 本群未允许主动消息，跳过戳一戳回复（被动回复会被平台自动加 @）")
-				return
 			}
 			name := botName()
 			reply := ""
@@ -129,10 +119,22 @@ func init() {
 				// 频繁触发，不回复
 				return
 			}
-			c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			if _, err := bot.SendGroupProactiveText(c, groupOID, reply); err != nil {
-				logrus.Debugf("[chat] 戳一戳主动回复发送失败（gid=%d）: %v", ctx.Event.GroupID, err)
+			sent := false
+			if bot, ok := nb.BotOf(ctx.Event.SelfID); ok {
+				if groupOID, ok := bot.IDs().OID(ctx.Event.GroupID); ok && guard.ProactiveAllowed(ctx) {
+					c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					if _, err := bot.SendGroupProactiveText(c, groupOID, reply); err != nil {
+						logrus.Debugf("[chat] 戳一戳主动回复失败（gid=%d），回退被动回复: %v", ctx.Event.GroupID, err)
+					} else {
+						sent = true
+					}
+					cancel()
+				}
+			}
+			if !sent {
+				// 主动消息未允许 / 主动发送失败：使用基座为戳一戳建立的被动票据兜底。
+				// 平台可能在客户端展示上自动加 @戳人者，但功能在无主动权限时仍可用。
+				ctx.SendChain(message.Text(reply))
 			}
 		})
 

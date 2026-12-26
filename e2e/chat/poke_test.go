@@ -97,15 +97,34 @@ func TestChatPokeByGroupMemberTargetingBot(t *testing.T) {
 	}
 }
 
-// 未允许主动消息时，戳一戳回复应跳过：不能回退到会被平台自动加 @ 的被动回复。
-func TestChatPokeSkippedWithoutProactive(t *testing.T) {
+// 未允许主动消息时，退回戳一戳事件的被动票据回复（保证功能不依赖主动消息；
+// 平台客户端可能对被动回复自动加 @，但这里请求体正文仍是不带 @ 的纯文本）。
+func TestChatPokeFallsBackToPassiveWithoutProactive(t *testing.T) {
 	h := newHarness(t)
 	h.fp.DenyProactive = true
 	group := fmt.Sprintf("G_POKE_DENY_%d", time.Now().UnixNano())
 	h.say(t, group, "U_PRE", "打个招呼", false, 300*time.Millisecond)
 	feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
-	if got := waitSentText(t, h, 500*time.Millisecond); got != "" {
-		t.Fatalf("未允许主动消息时不应回复戳一戳（否则会带 @），实际: %q", got)
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+			MsgID   string `json:"msg_id"`
+		}
+		if err := json.Unmarshal(r.Body, &body); err != nil {
+			t.Fatalf("decode sent body: %v (%s)", err, r.Body)
+		}
+		if !strings.Contains(body.Content, "请不要戳nanobot") && !strings.Contains(body.Content, "戳nanobot干嘛") {
+			t.Fatalf("未允许主动消息时戳一戳应走被动兜底回复，实际: %q", body.Content)
+		}
+		if strings.Contains(body.Content, "@") {
+			t.Fatalf("被动兜底请求体本身也不应拼接 @: %q", body.Content)
+		}
+		if body.MsgID == "" {
+			t.Fatalf("未允许主动消息时应使用戳一戳被动票据回复（msg_id 不为空），实际 body: %s", r.Body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("未允许主动消息时戳一戳没有走被动兜底回复")
 	}
 }
 
