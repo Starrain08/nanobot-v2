@@ -8,7 +8,6 @@
 package chat
 
 import (
-	"context"
 	"math/rand"
 	"strconv"
 	"sync"
@@ -17,7 +16,6 @@ import (
 	nb "github.com/FloatTech/NanoBot/v2/internal"
 	ctrl "github.com/FloatTech/zbpctrl"
 	"github.com/FloatTech/zbputils/control"
-	"github.com/sirupsen/logrus"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/extension/rate"
 	"github.com/wdvxdr1123/ZeroBot/message"
@@ -119,12 +117,14 @@ func init() {
 	// 5 分钟 8 块；一次消耗 3 块时回复"请不要戳"，否则消耗 1 块回复"干嘛"；耗尽则忽略。
 	//
 	// 注意：实测用戳一戳事件的 msg_id 做被动回复时，平台会在客户端自动加上戳人者
-	// 的 @（如「@星雨 请不要戳星雨 >_<」），请求体本身并没有 @ 字符。因此这里优先
-	// 用 SendGroupProactiveText 主动发送，回复内容保持纯文本、不带 @。
+	// 的 @（如「@星雨 请不要戳星雨 >_<」），请求体本身并没有 @ 字符。因此基座给戳一戳
+	// 票据打了 PreferProactive 标记，正常发送通道会优先主动发送（不带 msg_id）、
+	// 未允许主动消息或主动失败时自动用这张票据被动兜底。
 	//
-	// 该功能本质仍属于被动可回复：群未允许主动消息或主动发送失败时，回退到
-	// ctx.SendChain 用基座为戳一戳建立的被动票据兜底，保证没有主动消息权限也能
-	// 正常使用（被动兜底时平台可能自动加 @，这是平台行为）。
+	// 插件这里不再自己调基座直发方法：只负责上游令牌桶、主动权限预热/失败冷却，然后
+	// 用标准的 ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(reply))，
+	// 和其他插件一样走 ZeroBot 的 send_group_msg 正常消息通道（日志/发送统计统一由
+	// 正常通道处理）。被动兜底时平台可能自动加 @，这是平台行为。
 	engine.On("notice/notify/poke", zero.OnlyToMe).SetBlock(false).
 		Handle(func(ctx *zero.Ctx) {
 			if ctx.Event.GroupID == 0 {
@@ -142,57 +142,48 @@ func init() {
 				return
 			}
 			gid := ctx.Event.GroupID
-			sent := false
+			// 先让基座知道本群是否允许主动消息（带失败冷却）：正常发送通道看到戳一戳
+			// 票据的 PreferProactive 标记后会自动优先主动发送，未允许/失败再被动兜底。
 			bot, botOK := nb.BotOf(ctx.Event.SelfID)
 			groupOID, oidOK := "", false
 			if botOK {
 				groupOID, oidOK = bot.IDs().OID(gid)
 			}
+			proactiveReady := false
 			if botOK && oidOK {
-				proactiveOK := false
 				if bot.Caps().Proactive(nb.SceneGroup, groupOID) {
-					// Caps 已确认允许（或收到 allow 变更事件置 true）：优先主动回复。
 					pokeProactiveMiss.Delete(gid)
-					proactiveOK = true
+					proactiveReady = true
 				} else if !pokeProactiveCooling(gid) {
 					if guard.ProactiveAllowed(ctx) {
 						pokeProactiveMiss.Delete(gid)
-						proactiveOK = true
+						proactiveReady = true
 					} else {
 						markPokeProactiveMiss(gid)
 					}
-				}
-				if proactiveOK {
-					c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					if _, err := bot.SendGroupProactiveText(c, groupOID, reply); err != nil {
-						// 主动发送被拒/失败（如 40034100/40034105）：短暂冷却，避免每次戳
-						// 都先撞一次主动接口再兜底；本条立即回退被动回复。
-						markPokeProactiveMiss(gid)
-						logrus.Warnf("[chat] 戳一戳主动回复失败（gid=%d），回退被动回复: %v", gid, err)
-					} else {
-						sent = true
-					}
-					cancel()
 				}
 			}
-			if !sent {
-				// 主动消息未允许 / 主动发送失败：回退到基座为戳一戳建立的被动票据。
-				// 平台可能在客户端展示上自动加 @戳人者，但功能在无主动权限时仍可用。
-				//
-				// 优先用事件携带的 poke_msg_id 精确指定这张票据；只有通知没有携带
-				// poke_msg_id（旧事件/测试注入）时才退回 ctx.SendChain 的会话最新票据。
-				pokeMsgID := ctx.Event.RawEvent.Get("poke_msg_id").String()
-				if pokeMsgID == "" {
-					ctx.SendChain(message.Text(reply))
-					return
+			// 和其他插件一样走 ZeroBot 正常消息通道：ctx.SendChain → send_group_msg。
+			// 用标准 Reply(ctx.Event.MessageID) 精确绑定戳一戳票据（并发普通消息不会抢走）；
+			// 基座的普通发送链路会按票据标记主动优先、未授权/失败自动被动兜底，
+			// 成功/失败日志、发送统计等都由正常通道统一处理。
+			segs := make(message.Message, 0, 2)
+			switch id := ctx.Event.MessageID.(type) {
+			case int64:
+				if id != 0 {
+					segs = append(segs, message.Reply(id))
 				}
-				if botOK && oidOK {
-					c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					if _, err := bot.SendGroupPassiveText(c, groupOID, pokeMsgID, reply); err != nil {
-						logrus.Warnf("[chat] 戳一戳被动兜底回复失败（gid=%d）: %v", gid, err)
-					}
-					cancel()
+			case string:
+				if id != "" {
+					segs = append(segs, message.Reply(id))
 				}
+			}
+			segs = append(segs, message.Text(reply))
+			ctx.SendChain(segs...)
+			// 若发送过程中基座因平台拒绝（40034100/40034105）撤回了主动权限缓存，
+			// 进入冷却，避免后续每次戳一戳都先撞一次主动发送再兜底。
+			if proactiveReady && botOK && oidOK && !bot.Caps().Proactive(nb.SceneGroup, groupOID) {
+				markPokeProactiveMiss(gid)
 			}
 		})
 

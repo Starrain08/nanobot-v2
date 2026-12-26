@@ -70,6 +70,11 @@ type Ticket struct {
 	RecvAt time.Time
 	// Idle 是这条消息来之前，本会话沉默了多久（首次/长待机后的指令才关心）。
 	Idle time.Duration
+	// PreferProactive 标记这条被动票据来自「戳一戳」类回复：平台会对该 msg_id
+	// 的被动回复自动加 @戳人者，所以正常发送通道优先走主动消息（不带 msg_id），
+	// 仅在主动消息不可用/被拒时才用这张票据被动兜底。只影响这张票据的回复，
+	// 不改变普通消息的被动优先行为。
+	PreferProactive bool
 	// reported 表示首条回复耗时已经打过日志，避免每次回复都打。
 	reported bool
 }
@@ -777,63 +782,6 @@ func (b *Bot) SendC2C(ctx context.Context, userOID string, msg message.Message) 
 	return b.send(ctx, SceneC2C, userOID, msg)
 }
 
-// SendGroupPassiveText 用指定的入站消息 msg_id（例如戳一戳事件的 id）被动回复群文本。
-// 它不走"会话最新票据"选择，避免处理期间来了新普通消息时回复串到别的消息下。
-// 仅作兜底使用：平台可能对特定被动回复（如戳一戳）自动加 @，优先用主动文本。
-func (b *Bot) SendGroupPassiveText(ctx context.Context, groupOID, msgID, text string) (int64, error) {
-	if groupOID == "" || msgID == "" || text == "" {
-		return 0, fmt.Errorf("%w: empty passive text/ticket", ErrUnsupported)
-	}
-	gid := b.ids.IID("group", groupOID)
-	// 先记录 gid（IID 可能新建映射），成功后再按统一格式写一条发送日志。
-	if _, ok := b.win.TicketFor(msgID); !ok {
-		return 0, fmt.Errorf("%w: poke passive ticket unavailable", ErrNoReplyWindow)
-	}
-	post := &MessagePost{MsgType: 0, Content: escapeText(text)}
-	id, err := b.deliver(ctx, SceneGroup, groupOID, post, msgID)
-	if err != nil {
-		return 0, err
-	}
-	b.log.Infof("[api] 发送群消息(%d): %s (id=%d)", gid, text, id)
-	return id, nil
-}
-
-// SendGroupProactiveText 以纯主动消息发送一条群文本，不携带 msg_id/event_id，
-// 不消费任何被动票据。用于"被动回复会被平台自动加 @"的场景（例如戳一戳）。
-//
-// 与 SendGroup 不同：本方法刻意绕过被动票据选择；调用前应确认当前群允许主动
-// 消息（如 guard.ProactiveAllowed / BotState），且群主动权限必须已在 Caps 缓存为
-// true，否则返回 ErrNoReplyWindow。平台拒绝 40034100/40034105 时撤销缓存并映射
-// 为 ErrNoReplyWindow。
-func (b *Bot) SendGroupProactiveText(ctx context.Context, groupOID, text string) (int64, error) {
-	if groupOID == "" || text == "" {
-		return 0, fmt.Errorf("%w: empty proactive text", ErrUnsupported)
-	}
-	if !b.caps.Proactive(SceneGroup, groupOID) {
-		return 0, ErrNoReplyWindow
-	}
-	post := &MessagePost{MsgType: 0, Content: escapeText(text)}
-	sent, err := b.post(ctx, SceneGroup, groupOID, post)
-	if err != nil {
-		if ee, ok := err.(*EmbeddedError); ok {
-			switch ee.ErrCode {
-			case 40034100, 40034105: // proactive throttled / not authorised
-				b.caps.SetProactive(SceneGroup, groupOID, false)
-				return 0, fmt.Errorf("%w: %v", ErrNoReplyWindow, err)
-			case 40034006, 1100100, 1100101:
-				return 0, fmt.Errorf("%w: %v", ErrContentRejected, err)
-			}
-		}
-		return 0, err
-	}
-	id := b.accept(SceneGroup, groupOID, sent, post)
-	// 与 ZeroBot SendGroupMessage 的成功日志保持一致：直接经基座直发的群消息
-	// 也必须留下 `[api] 发送群消息(gid): 内容 (id=平台消息id)`，否则后台看不到
-	// 戳一戳这类不经过 ZeroBot API 的回复动作。
-	b.log.Infof("[api] 发送群消息(%d): %s (id=%d)", b.ids.IID("group", groupOID), text, id)
-	return id, nil
-}
-
 // send implements the passive-first pipeline.
 func (b *Bot) send(ctx context.Context, scene Scene, target string, msg message.Message) (int64, error) {
 	return b.sendWithTicket(ctx, scene, target, msg, "")
@@ -982,6 +930,33 @@ func (b *Bot) deliver(ctx context.Context, scene Scene, target string, post *Mes
 			return 0, err
 		}
 		return b.accept(scene, target, sent, post), nil
+	}
+	// 戳一戳被动票据：优先走主动消息（不携带 msg_id）避免平台在被动回复上自动
+	// 加 @戳人者；群未允许主动消息或主动发送失败时，继续往下走这张票据的被动兜底。
+	// 这里仍是普通发送通道的一部分：插件用 ctx.SendChain / SendGroupMessage 即可，
+	// 无需直接调用基座直发方法。用 Reply(trigger internal message_id) 可把这个
+	// 请求精确绑定到戳一戳票据，不会被并发普通消息抢占。
+	if hasTicket && t.PreferProactive && scene == SceneGroup && post.EventID == "" && b.caps.Proactive(scene, target) {
+		active := *post
+		active.MsgID, active.MsgSeq, active.EventID = "", 0, ""
+		// 用 Reply 段只是借它把请求精确绑定到戳一戳票据；主动消息不应真的引用戳一戳。
+		if active.MessageReference != nil && active.MessageReference.MessageID == t.MsgID {
+			active.MessageReference = nil
+		}
+		sent, err := b.post(ctx, scene, target, &active)
+		if err == nil {
+			// 主动发送没有消耗平台的被动配额，归还本地 NextFor 预占的序号。
+			b.win.RefundTicket(t.MsgID, t.Seq)
+			return b.accept(scene, target, sent, &active), nil
+		}
+		if ee, ok := err.(*EmbeddedError); ok {
+			switch ee.ErrCode {
+			case 40034100, 40034105: // 主动消息被限频/未授权：撤销主动权限缓存，立即被动兜底
+				b.caps.SetProactive(scene, target, false)
+			}
+		}
+		b.log.Debugf("[poke] 主动回复失败，回退被动票据（%s）: %v", t.MsgID, err)
+		// 不 return：继续走下面的被动票据发送与完整错误处理链。
 	}
 	if hasTicket {
 		// A reply quoting the trigger is already expressed by msg_id.

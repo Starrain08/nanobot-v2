@@ -291,10 +291,12 @@ guard.RequireFullMemberList(`^娶群友\s*$`)
 - 只把**其他群友戳机器人**的事件转成 OneBot 风格的 `notice/notify/poke`（`notice_type=notify`、`sub_type=poke`、`target_id=self_id`），使 `zero.OnlyToMe` 成立；
 - 目标判定：`to.is_you == true`；`GROUP_AT_MESSAGE_CREATE` 下若缺少 `is_you`，按该事件只会因机器人被选中而下发视为戳机器人；
 - 忽略：自己戳自己（`from.id == to.id` / `from.is_you == true`）、戳其他群友（`to.is_you == false`）、`from.bot == true`、以及 C2C 戳一戳；被忽略的戳一戳不会落成空正文消息（避免 chat 的 @ 空正文反应误触发）；
-- 戳一戳事件携带的 `id` 虽然可以作为 `msg_id` 被动回复（实测接口接受），但平台**会在客户端自动在回复前面加上戳人者的 @**（请求体本身不含 @）。因此 chat 优先使用 `Bot.SendGroupProactiveText` 以纯主动文本发送（不携带 `msg_id`/`event_id`），内容保持纯文本、不会出现多余的 @；基座仍为戳一戳建立被动票据，供主动消息不可用时兜底；
+- 戳一戳事件携带的 `id` 虽然可以作为 `msg_id` 被动回复（实测接口接受），但平台**会在客户端自动在回复前面加上戳人者的 @**（请求体本身不含 @）。基座为戳一戳建立带 `PreferProactive` 标记的被动票据，并在通知里携带内部 `message_id`；
 - `chat` 插件恢复上游「戳一戳BOT」反应，使用与上游一致的令牌桶：5 分钟 8 块，优先一次消耗 3 块回复 `请不要戳{bot} >_<`，否则消耗 1 块回复 `喂(#\`O′) 戳{bot} 干嘛！`，耗尽则忽略；
-- chat 的戳一戳回复**优先走主动消息**：当前群允许主动消息时用 `SendGroupProactiveText`，回复不带 @；
-- **被动消息作为兜底**：基座仍为戳一戳建立被动票据，并在通知事件里带 `poke_msg_id`；群未允许主动消息或主动发送失败时，chat 用 `SendGroupPassiveText` 按该 id 精确被动回复（不取「会话最新票据」，避免并发普通消息导致回复串到别的消息下），随后对主动权限做 5 分钟失败冷却，避免每次戳一戳都等待 `bot_state` 或重复撞主动接口；若平台下发 `allow_proactive_msg` 变更事件置为允许，则立即恢复主动优先。功能不依赖主动消息权限也能使用（被动兜底时 QQ 客户端可能按平台行为自动加 @戳人者，请求体正文本身不含 @）。两条直发路径成功后都会写与普通回复一致的后台发送日志：`[api] 发送群消息(gid): 内容 (id=平台消息id)`；失败会写 WARN 日志。
+- **回复走正常消息通道**：chat 只做令牌桶与主动权限预热/失败冷却，然后用标准 `ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(reply))` 发送，和其他插件一样经过 ZeroBot `send_group_msg` 正常通道（成功日志 `[api] 发送群消息(...)`、失败 `[api] send_group_msg` 警告、发送统计等统一由正常通道处理，插件不再直接调用基座直发方法）；
+- 基座普通发送路径处理带 `PreferProactive` 标记的票据：**群允许主动消息时优先主动发送**（请求不携带 `msg_id`/`event_id`/`message_reference`，不带 @）；**群未允许主动消息或主动发送失败时自动用原戳一戳票据被动兜底**（请求体正文不含 @，QQ 客户端可能按平台行为自动加 @戳人者）；
+- `Reply(ctx.Event.MessageID)` 会把请求精确绑定到原戳一戳票据：即使处理期间又来了普通消息覆盖了「会话最新票据」，也不会把戳一戳回复串到别的消息下面；主动发送成功不消耗被动配额（只归还本地预占序号）；
+- chat 对主动权限做 5 分钟失败冷却：未允许/查询失败/主动被平台拒绝（40034100/40034105 由基座撤销缓存）后冷却期内直接被动兜底，不再反复等 `bot_state` 或撞主动接口；若平台下发 `allow_proactive_msg` 变更事件置为允许，则立即恢复主动优先。
 
 ### 主动消息能力门控
 

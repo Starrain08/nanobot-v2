@@ -261,9 +261,9 @@ const groupTicketLimit = 50
 // ZeroBot 的 zero.OnlyToMe 成立，供 chat 插件恢复"戳一戳BOT"反应。
 //
 // 注意：戳一戳事件自带的 id 可作为 msg_id 被动回复，但实测（2026-12-26）平台会
-// 自动在被动回复前面加上戳人者 @；因此 chat 优先走主动文本发送
-// （SendGroupProactiveText）避免多余 @。这里仍为戳一戳建立被动票据，作为群未允许
-// 主动消息 / 主动发送失败时的兜底，保证该功能不依赖主动消息也能回复。
+// 自动在被动回复前面加上戳人者 @；因此这里为票据打上 PreferProactive 标记，普通
+// 发送通道（ctx.SendChain / SendGroupMessage）会优先发主动消息避免多余 @，群未允许
+// 主动消息 / 主动发送失败时再生效为被动兜底，保证该功能不依赖主动消息也能回复。
 func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 	if ev.GroupOpenID == "" {
 		return
@@ -317,14 +317,20 @@ func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 		}
 	}
 	b.rememberPerson(gid, uid, username, card, role, avatar)
-	// 建立被动票据作为兜底：chat 优先主动发送（避免平台自动 @）；群未允许主动
-	// 消息或主动发送失败时，回退到 ctx.SendChain 用这张票据被动回复。
+	// 建立被动票据作为兜底：这张票据带 PreferProactive 标记，普通发送通道
+	// （ctx.SendChain / SendGroupMessage）会优先走主动文本（避免平台自动 @），
+	// 群未允许主动消息或主动发送失败时再自动回退用这张票据被动回复。
+	// 事件里带内部 message_id，插件用标准的 message.Reply(ctx.Event.MessageID)
+	// 即可把回复精确绑定到这张票据（避免并发普通消息抢占最新票据）。
+	var mid int64
 	if !strings.HasPrefix(ev.ID, "INJ_") && ev.ID != "" {
-		b.ids.PutMsg(ev.ID)
-		b.win.Touch(b.selfID, SceneGroup, ev.GroupOpenID, ev.ID, groupTicketLimit, groupPassiveTTL, fromID)
+		mid = b.ids.PutMsg(ev.ID)
+		if t := b.win.Touch(b.selfID, SceneGroup, ev.GroupOpenID, ev.ID, groupTicketLimit, groupPassiveTTL, fromID); t != nil {
+			t.PreferProactive = true
+		}
 	}
 	b.log.Infof("收到群戳一戳：group=%s from=%s target=self", ev.GroupOpenID, fromID)
-	b.emit(map[string]interface{}{
+	payload := map[string]interface{}{
 		"post_type":   "notice",
 		"notice_type": "notify",
 		"sub_type":    "poke",
@@ -334,10 +340,11 @@ func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 		"group_id":    gid,
 		"target_id":   b.selfID,
 		"operator_id": uid,
-		// 仅供插件回退被动回复时精确对回这条戳一戳的票据，避免并发普通消息
-		// 抢占"会话最新票据"导致回复串到别的消息下面。
-		"poke_msg_id": ev.ID,
-	}, p)
+	}
+	if mid != 0 {
+		payload["message_id"] = mid
+	}
+	b.emit(payload, p)
 }
 
 func (b *Bot) onC2CMessage(p *Payload) {
