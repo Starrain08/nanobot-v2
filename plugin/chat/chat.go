@@ -168,7 +168,7 @@ func init() {
 						// 主动发送被拒/失败（如 40034100/40034105）：短暂冷却，避免每次戳
 						// 都先撞一次主动接口再兜底；本条立即回退被动回复。
 						markPokeProactiveMiss(gid)
-						logrus.Debugf("[chat] 戳一戳主动回复失败（gid=%d），回退被动回复: %v", gid, err)
+						logrus.Warnf("[chat] 戳一戳主动回复失败（gid=%d），回退被动回复: %v", gid, err)
 					} else {
 						sent = true
 					}
@@ -189,7 +189,7 @@ func init() {
 				if botOK && oidOK {
 					c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 					if _, err := bot.SendGroupPassiveText(c, groupOID, pokeMsgID, reply); err != nil {
-						logrus.Debugf("[chat] 戳一戳被动兜底回复失败（gid=%d）: %v", gid, err)
+						logrus.Warnf("[chat] 戳一戳被动兜底回复失败（gid=%d）: %v", gid, err)
 					}
 					cancel()
 				}

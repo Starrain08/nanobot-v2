@@ -784,11 +784,18 @@ func (b *Bot) SendGroupPassiveText(ctx context.Context, groupOID, msgID, text st
 	if groupOID == "" || msgID == "" || text == "" {
 		return 0, fmt.Errorf("%w: empty passive text/ticket", ErrUnsupported)
 	}
+	gid := b.ids.IID("group", groupOID)
+	// 先记录 gid（IID 可能新建映射），成功后再按统一格式写一条发送日志。
 	if _, ok := b.win.TicketFor(msgID); !ok {
 		return 0, fmt.Errorf("%w: poke passive ticket unavailable", ErrNoReplyWindow)
 	}
 	post := &MessagePost{MsgType: 0, Content: escapeText(text)}
-	return b.deliver(ctx, SceneGroup, groupOID, post, msgID)
+	id, err := b.deliver(ctx, SceneGroup, groupOID, post, msgID)
+	if err != nil {
+		return 0, err
+	}
+	b.log.Infof("[api] 发送群消息(%d): %s (id=%d)", gid, text, id)
+	return id, nil
 }
 
 // SendGroupProactiveText 以纯主动消息发送一条群文本，不携带 msg_id/event_id，
@@ -819,7 +826,12 @@ func (b *Bot) SendGroupProactiveText(ctx context.Context, groupOID, text string)
 		}
 		return 0, err
 	}
-	return b.accept(SceneGroup, groupOID, sent, post), nil
+	id := b.accept(SceneGroup, groupOID, sent, post)
+	// 与 ZeroBot SendGroupMessage 的成功日志保持一致：直接经基座直发的群消息
+	// 也必须留下 `[api] 发送群消息(gid): 内容 (id=平台消息id)`，否则后台看不到
+	// 戳一戳这类不经过 ZeroBot API 的回复动作。
+	b.log.Infof("[api] 发送群消息(%d): %s (id=%d)", b.ids.IID("group", groupOID), text, id)
+	return id, nil
 }
 
 // send implements the passive-first pipeline.

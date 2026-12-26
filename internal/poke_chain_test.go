@@ -1,6 +1,7 @@
 package nb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -74,12 +75,18 @@ func TestSendGroupPassiveTextUsesExplicitTicketAfterNewerMessage(t *testing.T) {
 	b, fp := newTestBot(t)
 	defer fp.Close()
 	group := "G_EXPLICIT_TICKET"
+	var logBuf bytes.Buffer
+	b.log.SetOutput(&logBuf)
 	b.win.Touch(b.selfID, SceneGroup, group, "ROBOT1.0_POKE_OLD", groupTicketLimit, groupPassiveTTL, "U_POKER")
 	// 新普通消息抢占「会话最新票据」
 	b.win.Touch(b.selfID, SceneGroup, group, "MSG_LATER", groupTicketLimit, groupPassiveTTL, "U_OTHER")
 	if _, err := b.SendGroupPassiveText(context.Background(), group, "ROBOT1.0_POKE_OLD", "请不要戳星雨 >_<"); err != nil {
 		t.Fatalf("SendGroupPassiveText: %v", err)
 	}
+	if logs := logBuf.String(); !strings.Contains(logs, "INFO [api] 发送群消息(") || !strings.Contains(logs, "请不要戳星雨 >_< (id=") || strings.Contains(logs, "(id=0)") {
+		t.Fatalf("被动兜底发送成功后缺少后台发送日志: %q", logs)
+	}
+	logBuf.Reset()
 	select {
 	case r := <-fp.Sent:
 		var body struct {
@@ -115,6 +122,9 @@ func TestSendGroupPassiveTextUsesExplicitTicketAfterNewerMessage(t *testing.T) {
 	b.Caps().SetProactive(SceneGroup, group, true)
 	if _, err := b.SendGroupProactiveText(context.Background(), group, "请不要戳星雨 >_<"); err != nil {
 		t.Fatalf("SendGroupProactiveText: %v", err)
+	}
+	if logs := logBuf.String(); !strings.Contains(logs, "INFO [api] 发送群消息(") || !strings.Contains(logs, "请不要戳星雨 >_< (id=") || strings.Contains(logs, "(id=0)") {
+		t.Fatalf("主动发送成功后缺少后台发送日志: %q", logs)
 	}
 	select {
 	case r := <-fp.Sent:
