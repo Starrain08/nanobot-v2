@@ -2,6 +2,7 @@ package nb
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -214,5 +215,198 @@ func TestQuoteLongTranscriptTruncatedAndMarked(t *testing.T) {
 	raw := quoted["raw_message"].(string)
 	if !strings.Contains(raw, "引用内容过长，已截断") || strings.Contains(raw, long) {
 		t.Fatalf("long raw_message not truncated: %q", raw[:min(len(raw), 200)])
+	}
+}
+
+func TestForwardMediaAttachmentsAndQuoteResolution(t *testing.T) {
+	b := newCapsTestBot(t)
+	// Real 2026-12-26 capture shape: attachment-only nodes have no [消息内容];
+	// image carries URL/尺寸/大小, file carries only 文件名/大小.
+	origContent := "[群聊的聊天记录]\n" +
+		"=== 消息 1 ===\n[发送者] 空之梦\n[附件1] 类型:图片 文件名:shot.png 尺寸:1493x1000 大小:202.0KB URL:https://example.invalid/shot.png?rkey=orig\n\n" +
+		"=== 消息 2 ===\n[发送者] 空之梦\n[附件1] 类型:文件 文件名:转发测试文件.txt 大小:49B\n"
+	fwd := quoteTestEvent(t, b, "EV_FM1", map[string]interface{}{
+		"id": "MSG_MEDIA_FWD", "group_openid": "G_QF_MEDIA", "content": origContent, "message_type": 102,
+		"timestamp":     "2026-12-26T15:52:03+08:00",
+		"author":        map[string]interface{}{"member_openid": "U_FM", "username": "空之梦"},
+		"message_scene": map[string]interface{}{"source": "default", "ext": []string{"msg_idx=REF_MEDIA_FWD"}},
+	})
+	nodes, ok := fwd["forward_nodes"].([]interface{})
+	if !ok || len(nodes) != 2 {
+		t.Fatalf("forward_nodes = %v", fwd["forward_nodes"])
+	}
+	n1 := nodes[0].(map[string]interface{})
+	n2 := nodes[1].(map[string]interface{})
+	if n1["sender"] != "空之梦" || n1["content"] != "" {
+		t.Fatalf("node1 = %v", n1)
+	}
+	a1s, _ := n1["attachments"].([]interface{})
+	if len(a1s) != 1 {
+		t.Fatalf("node1 attachments = %v", n1["attachments"])
+	}
+	a1 := a1s[0].(map[string]interface{})
+	if a1["kind"] != "image" || a1["filename"] != "shot.png" || a1["dimensions"] != "1493x1000" || a1["size"] != "202.0KB" || !strings.Contains(a1["url"].(string), "rkey=orig") {
+		t.Fatalf("image attachment = %v", a1)
+	}
+	a2s, _ := n2["attachments"].([]interface{})
+	if len(a2s) != 1 {
+		t.Fatalf("node2 attachments = %v", n2["attachments"])
+	}
+	a2 := a2s[0].(map[string]interface{})
+	if a2["kind"] != "file" || a2["filename"] != "转发测试文件.txt" || a2["size"] != "49B" {
+		t.Fatalf("file attachment = %v", a2)
+	}
+	if _, has := a2["url"]; has {
+		t.Fatalf("file transcript has no URL, got %v", a2["url"])
+	}
+
+	// Quote the media forward card: platform reformats it into associated entries;
+	// URL query is re-signed, so matching must ignore the signed query.
+	quotedContent := "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n[消息类型] 引用消息\n[关联消息]\n" +
+		"--- 第1条 ---\n    [发送者] 空之梦\n    [附件1] 类型:图片 文件名:shot.png 尺寸:1493x1000 大小:202.0KB URL:https://example.invalid/shot.png?rkey=reissued\n" +
+		"--- 第2条 ---\n    [发送者] 空之梦\n    [附件1] 类型:文件 文件名:转发测试文件.txt 大小:49B\n"
+	quoted := quoteTestEvent(t, b, "EV_FM2", map[string]interface{}{
+		"id": "MSG_MEDIA_QUOTE", "group_openid": "G_QF_MEDIA", "content": " 引用测试回复-引用图片文件合并转发", "message_type": 103,
+		"timestamp":        "2026-12-26T15:53:00+08:00",
+		"author":           map[string]interface{}{"member_openid": "U2", "username": "引用者"},
+		"message_scene":    map[string]interface{}{"source": "default", "ext": []string{"ref_msg_idx=TMP_media_uuid"}},
+		"msg_elements":     []interface{}{map[string]interface{}{"content": quotedContent, "message_type": 103, "msg_idx": ""}},
+		"parallel_message": map[string]interface{}{"msg_nodes": []interface{}{map[string]interface{}{"content": "[聊天记录]", "message_type": 0}}},
+	})
+	q := quotedSeg(quoted)
+	if q == nil || q["resolved"] != "1" || q["msg_id"] != "MSG_MEDIA_FWD" || q["author"] != "U_FM" || q["is_forward"] != "1" {
+		t.Fatalf("media forward quote should resolve by node+attachment signature: %v", q)
+	}
+	fn, _ := q["forward_nodes"].(string)
+	for _, want := range []string{`"kind":"image"`, `"kind":"file"`, `"filename":"shot.png"`, `"filename":"转发测试文件.txt"`, `"dimensions":"1493x1000"`} {
+		if !strings.Contains(fn, want) {
+			t.Fatalf("quoted forward_nodes missing %s: %s", want, fn)
+		}
+	}
+}
+
+func feedC2CQuoteTest(t *testing.T, b *Bot, evID string, d map[string]interface{}) map[string]interface{} {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]interface{}{"id": evID, "op": 0, "s": 1, "t": "C2C_MESSAGE_CREATE", "d": d})
+	if err := b.Feed(raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range drainEvents(b) {
+		if m["post_type"] == "message" && m["message_type"] == "private" {
+			return m
+		}
+	}
+	t.Fatalf("no C2C event emitted for %s", evID)
+	return nil
+}
+
+func TestC2CQuoteSummaryAndOutboundResolution(t *testing.T) {
+	b := newCapsTestBot(t)
+	uid := b.ids.IID("user", "U_C2C")
+	// Bot's own outbound C2C message recorded by accept (same as real runtime).
+	botMid := b.accept(SceneC2C, "U_C2C", &SentMessage{ID: "BOT_C2C_SENT", ExtInfo: &MessageExtInfo{RefIdx: "REF_C2C_BOT"}}, &MessagePost{Content: "私聊托管说明"})
+	quoted := feedC2CQuoteTest(t, b, "EV_C2C_Q1", map[string]interface{}{
+		"id": "MSG_C2C_QUOTE", "content": "C2C引用测试回复", "message_type": 103,
+		"timestamp":        "2026-12-26T15:55:23+08:00",
+		"author":           map[string]interface{}{"id": "U_C2C", "user_openid": "U_C2C", "username": "空之梦"},
+		"message_scene":    map[string]interface{}{"source": "default", "ext": []string{"ref_msg_idx=REF_C2C_BOT", "msg_idx=REF_C2C_Q"}},
+		"msg_elements":     []interface{}{map[string]interface{}{"content": "私聊托管说明", "message_type": 103, "msg_idx": "REF_C2C_BOT"}},
+		"parallel_message": map[string]interface{}{"msg_nodes": []interface{}{map[string]interface{}{"content": "私聊托管说明", "message_type": 0}}},
+	})
+	q := quotedSeg(quoted)
+	if q == nil || q["resolved"] != "1" || q["id"] != fmt.Sprintf("%d", botMid) || q["msg_id"] != "BOT_C2C_SENT" || q["author"] != "bot" || q["orig_type"] != "0" {
+		t.Fatalf("C2C quote of bot message = %v (botMid=%d)", q, botMid)
+	}
+	if summary := quoteSummaryText(t, quoted); summary != "[引用] 私聊托管说明\n" {
+		t.Fatalf("C2C quote_summary = %q", summary)
+	}
+	if raw := quoted["raw_message"].(string); !strings.Contains(raw, "type=0") || !strings.Contains(raw, "私聊托管说明") {
+		t.Fatalf("C2C raw_message quote summary = %q", raw)
+	}
+	// The quoted event itself is remembered as a C2C recent message for later quotes.
+	if _, ok := b.resolveQuotedMessage(c2cRecentKey(uid), quoteQuery{RefIdx: "REF_C2C_Q", Text: "C2C引用测试回复"}); !ok {
+		t.Fatal("C2C inbound message not stored in recent cache")
+	}
+}
+
+func TestC2CForwardTranscriptAndQuotedForwardResolution(t *testing.T) {
+	b := newCapsTestBot(t)
+	content := "[空之梦和星雨的聊天记录]\n" +
+		"=== 消息 1 ===\n[消息内容] C2C引用测试原文-锚点\n[发送者] 空之梦\n\n" +
+		"=== 消息 2 ===\n[消息内容] 私聊里托管插件默认静默\n[发送者] 星雨\n\n" +
+		"=== 消息 3 ===\n[消息内容] C2C引用测试回复-引用机器人私聊消息\n[发送者] 空之梦\n[关联消息]\n--- 第1条 ---\n    [消息内容] 私聊里托管插件默认静默\n    [消息类型] 引用消息\n"
+	fwd := feedC2CQuoteTest(t, b, "EV_C2C_F1", map[string]interface{}{
+		"id": "MSG_C2C_FWD", "content": content, "message_type": 102,
+		"timestamp":     "2026-12-26T15:57:06+08:00",
+		"author":        map[string]interface{}{"id": "U_C2C", "user_openid": "U_C2C", "username": "空之梦"},
+		"message_scene": map[string]interface{}{"source": "default", "ext": []string{"msg_idx=REF_C2C_FWD"}},
+	})
+	if fwd["orig_message_type"] != float64(102) || fwd["is_forward"] != true {
+		t.Fatalf("C2C forward markers = %v/%v", fwd["orig_message_type"], fwd["is_forward"])
+	}
+	if nodes, ok := fwd["forward_nodes"].([]interface{}); !ok || len(nodes) != 3 {
+		t.Fatalf("C2C forward_nodes = %v", fwd["forward_nodes"])
+	}
+	quotedText := "=== 消息 1 ===\n[消息内容] [空之梦和星雨的聊天记录]\n[消息类型] 引用消息\n[关联消息]\n" +
+		"--- 第1条 ---\n    [消息内容] C2C引用测试原文-锚点\n    [发送者] 空之梦\n" +
+		"--- 第2条 ---\n    [消息内容] 私聊里托管插件默认静默\n    [发送者] 星雨\n" +
+		"--- 第3条 ---\n    [消息内容] C2C引用测试回复-引用机器人私聊消息\n    [发送者] 空之梦\n    [关联消息]\n    --- 第1条 ---\n        [消息内容] 私聊里托管插件默认静默\n        [消息类型] 引用消息\n"
+	quoted := feedC2CQuoteTest(t, b, "EV_C2C_F2", map[string]interface{}{
+		"id": "MSG_C2C_FWD_QUOTE", "content": "C2C引用测试回复-引用合并转发卡片", "message_type": 103,
+		"timestamp":        "2026-12-26T15:57:20+08:00",
+		"author":           map[string]interface{}{"id": "U_C2C", "user_openid": "U_C2C", "username": "空之梦"},
+		"message_scene":    map[string]interface{}{"source": "default", "ext": []string{"ref_msg_idx=TMP_c2c_uuid", "msg_idx=REF_C2C_Q2"}},
+		"msg_elements":     []interface{}{map[string]interface{}{"content": quotedText, "message_type": 103, "msg_idx": ""}},
+		"parallel_message": map[string]interface{}{"msg_nodes": []interface{}{map[string]interface{}{"content": "[聊天记录]", "message_type": 0}}},
+	})
+	q := quotedSeg(quoted)
+	if q == nil || q["resolved"] != "1" || q["msg_id"] != "MSG_C2C_FWD" || q["author"] != "U_C2C" || q["is_forward"] != "1" || q["orig_type"] != "0" {
+		t.Fatalf("C2C quote of forward card = %v", q)
+	}
+	if fn, ok := q["forward_nodes"].(string); !ok || !strings.Contains(fn, "C2C引用测试原文-锚点") || !strings.Contains(fn, "星雨") {
+		t.Fatalf("C2C quoted forward_nodes = %v", q["forward_nodes"])
+	}
+	if summary := quoteSummaryText(t, quoted); !strings.HasPrefix(summary, "[引用] === 消息 1 ===") || !strings.Contains(summary, "C2C引用测试原文-锚点") {
+		t.Fatalf("C2C forward quote_summary = %q", summary)
+	}
+	if raw := quoted["raw_message"].(string); !strings.Contains(raw, "forward=1") {
+		t.Fatalf("C2C forward raw summary = %q", raw)
+	}
+}
+
+func TestGroupAtEventForwardMetadataAndQuote(t *testing.T) {
+	b := newCapsTestBot(t)
+	content := "[群聊的聊天记录]\n=== 消息 1 ===\n[消息内容] 仅@事件转发正文\n[发送者] 空之梦\n"
+	raw, _ := json.Marshal(map[string]interface{}{
+		"id": "EV_AT_FWD", "op": 0, "s": 1, "t": "GROUP_AT_MESSAGE_CREATE",
+		"d": map[string]interface{}{
+			"id": "MSG_AT_FWD", "group_openid": "G_QF_AT", "content": content, "message_type": 102,
+			"timestamp":     "2026-12-26T16:10:00+08:00",
+			"author":        map[string]interface{}{"member_openid": "U_AT", "username": "空之梦"},
+			"message_scene": map[string]interface{}{"source": "default", "ext": []string{"msg_idx=REF_AT_FWD"}},
+		},
+	})
+	if err := b.Feed(raw); err != nil {
+		t.Fatal(err)
+	}
+	var fwd map[string]interface{}
+	for _, m := range drainEvents(b) {
+		if m["post_type"] == "message" {
+			fwd = m
+		}
+	}
+	if fwd == nil || fwd["orig_message_type"] != float64(102) || fwd["is_forward"] != true {
+		t.Fatalf("GROUP_AT_MESSAGE_CREATE forward metadata = %v", fwd)
+	}
+	quoted := quoteTestEvent(t, b, "EV_AT_Q", map[string]interface{}{
+		"id": "MSG_AT_Q", "group_openid": "G_QF_AT", "content": " @星雨 引用回复", "message_type": 103,
+		"timestamp":        "2026-12-26T16:10:05+08:00",
+		"author":           map[string]interface{}{"member_openid": "U2", "username": "乙"},
+		"message_scene":    map[string]interface{}{"source": "default", "ext": []string{"ref_msg_idx=TMP_at", "msg_idx=REF_AT_Q"}},
+		"msg_elements":     []interface{}{map[string]interface{}{"content": "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n[关联消息]\n--- 第1条 ---\n    [消息内容] 仅@事件转发正文\n    [发送者] 空之梦\n", "message_type": 103}},
+		"parallel_message": map[string]interface{}{"msg_nodes": []interface{}{map[string]interface{}{"content": "[聊天记录]", "message_type": 0}}},
+	})
+	if q := quotedSeg(quoted); q == nil || q["resolved"] != "1" || q["msg_id"] != "MSG_AT_FWD" {
+		t.Fatalf("only-at group forward quote = %v", q)
 	}
 }

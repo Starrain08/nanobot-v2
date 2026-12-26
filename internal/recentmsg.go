@@ -67,6 +67,14 @@ func (g *recentGroup) pruneLocked(now time.Time) {
 	}
 }
 
+// c2cRecentKey isolates C2C recent messages from group gids in the shared map.
+func c2cRecentKey(uid int64) int64 {
+	if uid > 0 {
+		return -uid
+	}
+	return uid
+}
+
 // rememberRecentMessage records a group message for quote resolution.
 func (b *Bot) rememberRecentMessage(gid int64, m recentMsg) {
 	if gid == 0 {

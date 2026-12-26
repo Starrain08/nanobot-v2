@@ -419,25 +419,91 @@ func (b *Bot) onC2CMessage(p *Payload) {
 		return b.ids.IID("user", oid)
 	})
 	segs = append(segs, b.attachmentSegments(ev.Attachments)...)
+	// C2C 引用与群聊同构（真实抓包 2026-12-26）：message_type=103、msg_elements
+	// 携带被引用正文/附件、message_scene.ref_msg_idx 指向原消息。
+	quoteExt := parseSceneExt(ev.MessageScene)
+	refIdx := quoteExt["ref_msg_idx"]
 	quotedAtts := quotedAttachments(&ev)
-	if ev.MessageType == 103 || len(ev.MsgElements) > 0 {
-		data := map[string]string{"resolved": "0"}
-		if t, ok := quotedOriginalType(&ev); ok {
-			data["orig_type"] = strconv.Itoa(t)
+	quoteText, quoteAuthor := "", ""
+	var quotedForwardNodes []ForwardNode
+	if len(ev.MsgElements) > 0 {
+		el, ok := findMsgElement(ev.MsgElements, refIdx)
+		if !ok {
+			el, ok = ev.MsgElements[0], true
 		}
-		if el, ok := quotedElement(&ev); ok {
-			if nodes := quotedForwardTranscript(rawText(el.Content)); len(nodes) > 0 {
-				data["is_forward"] = "1"
-				if raw, err := json.Marshal(nodes); err == nil {
-					data["forward_nodes"] = string(raw)
+		if ok {
+			if el.Author != nil {
+				quoteAuthor = el.Author.MemberOpenID
+				if quoteAuthor == "" {
+					quoteAuthor = el.Author.ID
+				}
+				if quoteAuthor == "" {
+					quoteAuthor = el.Author.UserOpenID
 				}
 			}
+			quoteText = rawText(el.Content)
+			quotedForwardNodes = quotedForwardTranscript(quoteText)
+		}
+	}
+	origType, hasOrigType := quotedOriginalType(&ev)
+	quoteTextTruncated := false
+	quoteTextLen := 0
+	quoteSummary := ""
+	if ev.MessageType == 103 && quoteText != "" {
+		quoteTextLen = len([]rune(quoteText))
+		display, truncated := truncateQuoteText(quoteText, quoteSummaryTextLimit)
+		quoteTextTruncated = truncated
+		quoteSummary = "[引用] " + display + "\n"
+	}
+	if ev.MessageType == 103 || refIdx != "" || len(ev.MsgElements) > 0 {
+		data := map[string]string{"resolved": "0"}
+		addQuoteMeta := func(d map[string]string) {
+			if hasOrigType {
+				d["orig_type"] = strconv.Itoa(origType)
+			}
+			if quoteTextTruncated {
+				d["text_truncated"] = "1"
+				d["text_length"] = strconv.Itoa(quoteTextLen)
+			}
+			if len(quotedForwardNodes) > 0 {
+				d["is_forward"] = "1"
+				if raw, err := json.Marshal(quotedForwardNodes); err == nil {
+					d["forward_nodes"] = string(raw)
+				}
+			}
+		}
+		addQuoteMeta(data)
+		q := quoteQuery{RefIdx: refIdx, AuthorOID: quoteAuthor, Text: quoteText, Attachments: quotedAtts}
+		if len(quotedForwardNodes) > 0 {
+			q.ForwardSig = forwardNodesSignature(quotedForwardNodes)
+		}
+		if target, ok := b.resolveQuotedMessage(c2cRecentKey(uid), q); ok {
+			data = map[string]string{
+				"resolved": "1",
+				"id":       itoa64(target.MID),
+				"msg_id":   target.OID,
+				"author":   target.AuthorOID,
+				"time":     strconv.FormatInt(target.At.Unix(), 10),
+			}
+			addQuoteMeta(data)
 		}
 		if raw, err := json.Marshal(quotedAtts); err == nil && len(quotedAtts) > 0 {
 			data["attachments"] = string(raw)
 		}
 		segs = append(segs, message.Segment{Type: "quoted", Data: data})
 	}
+	if quoteSummary != "" {
+		segs = append(segs, message.Segment{Type: "text", Data: map[string]string{
+			"text": quoteSummary, "quote_summary": "1",
+		}})
+	}
+	b.rememberRecentMessage(c2cRecentKey(uid), recentMsg{
+		MID: mid, OID: ev.ID, RefIdx: quoteExt["msg_idx"],
+		AuthorOID: userOID, Author: senderNickname(ev.Author.Username, ev.Author.MemberNickname),
+		Text: rawText(ev.Content), At: time.Now(),
+		OrigType: ev.MessageType, Attachments: append([]Attachment(nil), ev.Attachments...),
+		ForwardSig: forwardSignatureFromMessage(ev.MessageType, ev.Content),
+	})
 	b.rememberPerson(0, uid, ev.Author.Username, "", "", ev.Author.Avatar)
 	for _, m := range ev.Mentions {
 		oid := m.UserOpenID

@@ -1061,8 +1061,11 @@ func (b *Bot) accept(scene Scene, target string, sent *SentMessage, post ...*Mes
 	id := b.ids.PutMsg(sent.ID)
 	b.rememberRoute(id, scene, target)
 	b.rememberGroupIfAny(scene, target)
-	if scene == SceneGroup {
-		gid := b.ids.IID("group", target)
+	if scene == SceneGroup || scene == SceneC2C {
+		key := b.ids.IID("group", target)
+		if scene == SceneC2C {
+			key = c2cRecentKey(b.ids.IID("user", target))
+		}
 		var text, refIdx string
 		if len(post) > 0 && post[0] != nil {
 			text = post[0].Content
@@ -1073,7 +1076,7 @@ func (b *Bot) accept(scene Scene, target string, sent *SentMessage, post ...*Mes
 		if sent.ExtInfo != nil {
 			refIdx = sent.ExtInfo.RefIdx
 		}
-		b.rememberRecentMessage(gid, recentMsg{
+		b.rememberRecentMessage(key, recentMsg{
 			MID: id, OID: sent.ID, RefIdx: refIdx, AuthorOID: "bot", Author: b.Nick(),
 			Text: rawText(text), At: time.Now(),
 		})
