@@ -259,6 +259,10 @@ const groupTicketLimit = 50
 //
 // 符合条件的转成 OneBot 风格 notice/notify/poke 事件，target_id=selfID 使
 // ZeroBot 的 zero.OnlyToMe 成立，供 chat 插件恢复"戳一戳BOT"反应。
+//
+// 注意：戳一戳事件自带的 id 虽然可作为 msg_id 被动回复，但实测（2026-12-26）
+// 平台会自动在回复前面加上戳人者 @；因此这里不建立被动票据，chat 的戳一戳
+// 回复改走主动文本发送（SendGroupProactiveText），避免出现多余 @。
 func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 	if ev.GroupOpenID == "" {
 		return
@@ -312,12 +316,8 @@ func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 		}
 	}
 	b.rememberPerson(gid, uid, username, card, role, avatar)
-	if !strings.HasPrefix(ev.ID, "INJ_") && ev.ID != "" {
-		// 戳一戳作为群消息事件下发时带 id；建立被动票据，chat 的 SendChain 可优先
-		// 走被动回复（平台若不接受该 msg_id，基座会按既有错误链处理/降级）。
-		b.ids.PutMsg(ev.ID)
-		b.win.Touch(b.selfID, SceneGroup, ev.GroupOpenID, ev.ID, groupTicketLimit, groupPassiveTTL, fromID)
-	}
+	// 戳一戳不建立被动票据：实测平台会用该 msg_id 自动 @戳人者。需要回复的
+	// 插件（chat）改用 bot.SendGroupProactiveText 主动发送，内容不带 @。
 	b.log.Infof("收到群戳一戳：group=%s from=%s target=self", ev.GroupOpenID, fromID)
 	b.emit(map[string]interface{}{
 		"post_type":   "notice",

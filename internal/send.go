@@ -777,6 +777,37 @@ func (b *Bot) SendC2C(ctx context.Context, userOID string, msg message.Message) 
 	return b.send(ctx, SceneC2C, userOID, msg)
 }
 
+// SendGroupProactiveText 以纯主动消息发送一条群文本，不携带 msg_id/event_id，
+// 不消费任何被动票据。用于"被动回复会被平台自动加 @"的场景（例如戳一戳）。
+//
+// 与 SendGroup 不同：本方法刻意绕过被动票据选择；调用前应确认当前群允许主动
+// 消息（如 guard.ProactiveAllowed / BotState），且群主动权限必须已在 Caps 缓存为
+// true，否则返回 ErrNoReplyWindow。平台拒绝 40034100/40034105 时撤销缓存并映射
+// 为 ErrNoReplyWindow。
+func (b *Bot) SendGroupProactiveText(ctx context.Context, groupOID, text string) (int64, error) {
+	if groupOID == "" || text == "" {
+		return 0, fmt.Errorf("%w: empty proactive text", ErrUnsupported)
+	}
+	if !b.caps.Proactive(SceneGroup, groupOID) {
+		return 0, ErrNoReplyWindow
+	}
+	post := &MessagePost{MsgType: 0, Content: escapeText(text)}
+	sent, err := b.post(ctx, SceneGroup, groupOID, post)
+	if err != nil {
+		if ee, ok := err.(*EmbeddedError); ok {
+			switch ee.ErrCode {
+			case 40034100, 40034105: // proactive throttled / not authorised
+				b.caps.SetProactive(SceneGroup, groupOID, false)
+				return 0, fmt.Errorf("%w: %v", ErrNoReplyWindow, err)
+			case 40034006, 1100100, 1100101:
+				return 0, fmt.Errorf("%w: %v", ErrContentRejected, err)
+			}
+		}
+		return 0, err
+	}
+	return b.accept(SceneGroup, groupOID, sent, post), nil
+}
+
 // send implements the passive-first pipeline.
 func (b *Bot) send(ctx context.Context, scene Scene, target string, msg message.Message) (int64, error) {
 	return b.sendWithTicket(ctx, scene, target, msg, "")

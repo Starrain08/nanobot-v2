@@ -8,17 +8,21 @@
 package chat
 
 import (
+	"context"
 	"math/rand"
 	"strconv"
 	"sync"
 	"time"
 
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	ctrl "github.com/FloatTech/zbpctrl"
 	"github.com/FloatTech/zbputils/control"
+	"github.com/sirupsen/logrus"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/extension/rate"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
+	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 )
 
@@ -91,19 +95,44 @@ func init() {
 	// 戳一戳：基座只把"其他群友戳机器人"的官方 nudge 事件转成 notice/notify/poke，
 	// target_id=selfID 使 zero.OnlyToMe 成立。按上游 chat 的令牌桶限频：
 	// 5 分钟 8 块；一次消耗 3 块时回复"请不要戳"，否则消耗 1 块回复"干嘛"；耗尽则忽略。
+	//
+	// 注意：实测用戳一戳事件的 msg_id 做被动回复时，平台会在客户端自动加上戳人者
+	// 的 @（如「@星雨 请不要戳星雨 >_<」），请求体本身并没有 @ 字符。因此这里不用
+	// ctx.SendChain（它会优先拿被动票据），而是在群允许主动消息时用
+	// SendGroupProactiveText 主动发送，回复内容保持纯文本、不带 @。群未允许主动消息
+	// 时不发送，绝不回退到会带 @ 的被动回复。
 	engine.On("notice/notify/poke", zero.OnlyToMe).SetBlock(false).
 		Handle(func(ctx *zero.Ctx) {
 			if ctx.Event.GroupID == 0 {
 				return // 仅群聊戳一戳
 			}
+			bot, ok := nb.BotOf(ctx.Event.SelfID)
+			if !ok {
+				return
+			}
+			groupOID, ok := bot.IDs().OID(ctx.Event.GroupID)
+			if !ok {
+				return
+			}
+			if !guard.ProactiveAllowed(ctx) {
+				logrus.Debugln("[chat] 本群未允许主动消息，跳过戳一戳回复（被动回复会被平台自动加 @）")
+				return
+			}
 			name := botName()
+			reply := ""
 			switch {
 			case poke.Load(ctx.Event.GroupID).AcquireN(3):
-				ctx.SendChain(message.Text("请不要戳", name, " >_<"))
+				reply = "请不要戳" + name + " >_<"
 			case poke.Load(ctx.Event.GroupID).Acquire():
-				ctx.SendChain(message.Text("喂(#`O′) 戳", name, "干嘛！"))
+				reply = "喂(#`O′) 戳" + name + "干嘛！"
 			default:
 				// 频繁触发，不回复
+				return
+			}
+			c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if _, err := bot.SendGroupProactiveText(c, groupOID, reply); err != nil {
+				logrus.Debugf("[chat] 戳一戳主动回复发送失败（gid=%d）: %v", ctx.Event.GroupID, err)
 			}
 		})
 

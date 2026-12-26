@@ -67,29 +67,60 @@ func waitSentText(t *testing.T, h *harness, wait time.Duration) string {
 }
 
 // 其他群友戳机器人：基座把官方 message_type=104/nudge 转成 notice/notify/poke，
-// chat 恢复上游反应；即使群未允许主动消息，也通过 poke 事件的 msg_id 票据被动回复。
+// chat 用主动文本回复（不能走 poke 事件 msg_id 的被动回复，否则平台自动加 @）。
 func TestChatPokeByGroupMemberTargetingBot(t *testing.T) {
 	h := newHarness(t)
-	h.fp.DenyProactive = true
 	group := fmt.Sprintf("G_POKE_OK_%d", time.Now().UnixNano())
 	h.say(t, group, "U_PRE", "打个招呼", false, 300*time.Millisecond) // 让基座/插件控制层认识该群
 	feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
-	got := waitSentText(t, h, 2*time.Second)
-	if !strings.Contains(got, "请不要戳nanobot") && !strings.Contains(got, "戳nanobot干嘛") {
-		t.Fatalf("群友戳机器人应触发 chat 戳一戳反应，实际: %q", got)
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+			MsgID   string `json:"msg_id"`
+			EventID string `json:"event_id"`
+		}
+		if err := json.Unmarshal(r.Body, &body); err != nil {
+			t.Fatalf("decode sent body: %v (%s)", err, r.Body)
+		}
+		if !strings.Contains(body.Content, "请不要戳nanobot") && !strings.Contains(body.Content, "戳nanobot干嘛") {
+			t.Fatalf("群友戳机器人应触发 chat 戳一戳反应，实际: %q", body.Content)
+		}
+		if strings.Contains(body.Content, "@") {
+			t.Fatalf("戳一戳回复正文不应带 @: %q", body.Content)
+		}
+		if body.MsgID != "" || body.EventID != "" {
+			t.Fatalf("戳一戳回复必须主动发送，不应携带 msg_id/event_id: msg_id=%q event_id=%q", body.MsgID, body.EventID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("群友戳机器人没有收到 chat 回复")
+	}
+}
+
+// 未允许主动消息时，戳一戳回复应跳过：不能回退到会被平台自动加 @ 的被动回复。
+func TestChatPokeSkippedWithoutProactive(t *testing.T) {
+	h := newHarness(t)
+	h.fp.DenyProactive = true
+	group := fmt.Sprintf("G_POKE_DENY_%d", time.Now().UnixNano())
+	h.say(t, group, "U_PRE", "打个招呼", false, 300*time.Millisecond)
+	feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
+	if got := waitSentText(t, h, 500*time.Millisecond); got != "" {
+		t.Fatalf("未允许主动消息时不应回复戳一戳（否则会带 @），实际: %q", got)
 	}
 }
 
 // GROUP_AT_MESSAGE_CREATE 下平台可能不填 to.is_you；按事件语义仍视为目标为机器人。
 func TestChatPokeAtMessageWithoutIsYou(t *testing.T) {
 	h := newHarness(t)
-	h.fp.DenyProactive = true
 	group := fmt.Sprintf("G_POKE_AT_%d", time.Now().UnixNano())
 	h.say(t, group, "U_PRE", "打个招呼", false, 300*time.Millisecond)
 	feedNudge(t, h, "GROUP_AT_MESSAGE_CREATE", group, "U_POKER_AT", "BOT_OPENID", nil, false, false)
 	got := waitSentText(t, h, 2*time.Second)
 	if !strings.Contains(got, "请不要戳nanobot") && !strings.Contains(got, "戳nanobot干嘛") {
 		t.Fatalf("GROUP_AT_MESSAGE_CREATE 的戳一戳应触发 chat 反应，实际: %q", got)
+	}
+	if strings.Contains(got, "@") {
+		t.Fatalf("戳一戳回复不应带 @: %q", got)
 	}
 	if strings.Contains(got, "在此，有何贵干") {
 		t.Fatalf("戳一戳不应被当成普通 @ 空正文消息: %q", got)
