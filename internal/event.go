@@ -144,6 +144,7 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 	refIdx := quoteExt["ref_msg_idx"]
 	quoteText, quoteAuthor := "", ""
 	quotedAtts := quotedAttachments(&ev)
+	var quotedForwardNodes []ForwardNode
 	if len(ev.MsgElements) > 0 {
 		el, ok := findMsgElement(ev.MsgElements, refIdx)
 		if !ok {
@@ -156,24 +157,49 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 					quoteAuthor = el.Author.ID
 				}
 			}
-			var quoted strings.Builder
-			for _, e := range ev.MsgElements {
-				quoted.WriteString(e.Content)
-			}
-			// 引用内容先去掉 <@openid>/<emoji:id> 标记，避免把 openid 泄漏给插件
-			quoteText = rawText(quoted.String())
+			// 只取匹配 ref 的这一个元素的正文；真实事件里 msg_elements 目前
+			// 只有一个元素，但不要把所有元素都拼进来（并行/未来多元素扩展）。
+			// 引用内容先去掉 <@openid>/<emoji:id> 标记，避免 openid 泄漏给插件。
+			quoteText = rawText(el.Content)
+			quotedForwardNodes = quotedForwardTranscript(quoteText)
 		}
 	}
-	// 结构化引用段：把引用索引解析回可撤回的真实消息。
+	origType, hasOrigType := quotedOriginalType(&ev)
+	// 结构化引用段：把引用索引/附件指纹/转发签名解析回可撤回的真实消息。
 	// 追加在末尾，不影响 Message[0] 的指令匹配；紧接着再追加原有的
 	// "[引用] 正文" 文本段，保证"引用摘要在最后"的既有可见约定不变。
 	quoteSummary := ""
+	quoteTextTruncated := false
+	quoteTextLen := 0
 	if ev.MessageType == 103 && quoteText != "" {
-		quoteSummary = "[引用] " + quoteText + "\n"
+		quoteTextLen = len([]rune(quoteText))
+		display, truncated := truncateQuoteText(quoteText, quoteSummaryTextLimit)
+		quoteTextTruncated = truncated
+		quoteSummary = "[引用] " + display + "\n"
 	}
 	if ev.MessageType == 103 || refIdx != "" || len(ev.MsgElements) > 0 {
 		data := map[string]string{"resolved": "0"}
-		if target, ok := b.resolveQuotedMessage(gid, refIdx, quoteAuthor, quoteText); ok {
+		addQuoteMeta := func(d map[string]string) {
+			if hasOrigType {
+				d["orig_type"] = strconv.Itoa(origType)
+			}
+			if quoteTextTruncated {
+				d["text_truncated"] = "1"
+				d["text_length"] = strconv.Itoa(quoteTextLen)
+			}
+			if len(quotedForwardNodes) > 0 {
+				d["is_forward"] = "1"
+				if raw, err := json.Marshal(quotedForwardNodes); err == nil {
+					d["forward_nodes"] = string(raw)
+				}
+			}
+		}
+		addQuoteMeta(data)
+		q := quoteQuery{RefIdx: refIdx, AuthorOID: quoteAuthor, Text: quoteText, Attachments: quotedAtts}
+		if len(quotedForwardNodes) > 0 {
+			q.ForwardSig = forwardNodesSignature(quotedForwardNodes)
+		}
+		if target, ok := b.resolveQuotedMessage(gid, q); ok {
 			data = map[string]string{
 				"resolved": "1",
 				"id":       itoa64(target.MID),
@@ -181,6 +207,7 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 				"author":   target.AuthorOID,
 				"time":     strconv.FormatInt(target.At.Unix(), 10),
 			}
+			addQuoteMeta(data)
 		}
 		// 被引用消息的附件（文件/图片/视频/语音）单独放进 quoted 段与事件字段。
 		// 平台在引用事件里会重新下发原附件 URL，即使机器人从未收到原消息事件；
@@ -200,6 +227,9 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 		MID: mid, OID: ev.ID, RefIdx: quoteExt["msg_idx"],
 		AuthorOID: userOID, Author: senderNickname(ev.Author.Username, ev.Author.MemberNickname),
 		Text: rawText(ev.Content), At: time.Now(),
+		OrigType:    ev.MessageType,
+		Attachments: append([]Attachment(nil), ev.Attachments...),
+		ForwardSig:  forwardSignatureFromMessage(ev.MessageType, ev.Content),
 	})
 
 	b.rememberPerson(gid, uid, ev.Author.Username, ev.Author.MemberNickname,
@@ -230,6 +260,8 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 		"quoted_attachments": quotedAtts,
 		"raw_message":        buildRawMessage(&ev),
 		"message":            segs,
+		"orig_message_type":  ev.MessageType,
+		"is_forward":         ev.MessageType == 102,
 		"sender": map[string]interface{}{
 			"user_id":  uid,
 			"nickname": senderNickname(ev.Author.Username, ev.Author.MemberNickname),
@@ -242,6 +274,14 @@ func (b *Bot) onGroupMessage(p *Payload, atBot bool) {
 	}
 	if !atBot {
 		m["sub_type"] = "normal"
+	}
+	if ev.ParallelMessage != nil {
+		m["parallel_message"] = ev.ParallelMessage
+	}
+	if ev.MessageType == 102 {
+		if nodes := parseForwardTranscript(ev.Content); len(nodes) > 0 {
+			m["forward_nodes"] = nodes
+		}
 	}
 	b.emit(m, p)
 }
@@ -382,6 +422,17 @@ func (b *Bot) onC2CMessage(p *Payload) {
 	quotedAtts := quotedAttachments(&ev)
 	if ev.MessageType == 103 || len(ev.MsgElements) > 0 {
 		data := map[string]string{"resolved": "0"}
+		if t, ok := quotedOriginalType(&ev); ok {
+			data["orig_type"] = strconv.Itoa(t)
+		}
+		if el, ok := quotedElement(&ev); ok {
+			if nodes := quotedForwardTranscript(rawText(el.Content)); len(nodes) > 0 {
+				data["is_forward"] = "1"
+				if raw, err := json.Marshal(nodes); err == nil {
+					data["forward_nodes"] = string(raw)
+				}
+			}
+		}
 		if raw, err := json.Marshal(quotedAtts); err == nil && len(quotedAtts) > 0 {
 			data["attachments"] = string(raw)
 		}
@@ -399,6 +450,10 @@ func (b *Bot) onC2CMessage(p *Payload) {
 		b.rememberPerson(0, b.ids.IID("user", oid), m.Username, "", "", m.Avatar)
 	}
 
+	var c2cForwardNodes []ForwardNode
+	if ev.MessageType == 102 {
+		c2cForwardNodes = parseForwardTranscript(ev.Content)
+	}
 	b.emit(map[string]interface{}{
 		"post_type":          "message",
 		"message_type":       "private",
@@ -412,6 +467,10 @@ func (b *Bot) onC2CMessage(p *Payload) {
 		"quoted_attachments": quotedAtts,
 		"raw_message":        buildRawMessage(&ev),
 		"message":            segs,
+		"orig_message_type":  ev.MessageType,
+		"is_forward":         ev.MessageType == 102,
+		"parallel_message":   ev.ParallelMessage,
+		"forward_nodes":      c2cForwardNodes,
 		"sender": map[string]interface{}{
 			"user_id":  uid,
 			"nickname": senderNickname(ev.Author.Username, ev.Author.MemberNickname),
@@ -977,13 +1036,18 @@ func quoteSummary(ev *MessageEvent) string {
 			}
 		}
 	}
-	if el.MessageType != 0 {
+	if orig, ok := quotedOriginalType(ev); ok {
+		// parallel_message preserves the target's original type; msg_elements[]
+		// often reports the wrapper type 103 instead.
+		fmt.Fprintf(&b, " type=%d", orig)
+		if len(quotedForwardTranscript(rawText(el.Content))) > 0 {
+			b.WriteString(" forward=1")
+		}
+	} else if el.MessageType != 0 {
 		fmt.Fprintf(&b, " type=%d", el.MessageType)
 	}
 	if txt := rawText(el.Content); txt != "" {
-		if r := []rune(txt); len(r) > 300 {
-			txt = string(r[:300]) + "…"
-		}
+		txt, _ = truncateQuoteText(txt, quoteRawTextLimit)
 		b.WriteString(" : " + txt)
 	}
 	for _, a := range elementAttachments(el) {
@@ -995,6 +1059,22 @@ func quoteSummary(ev *MessageEvent) string {
 	}
 	b.WriteString("]")
 	return b.String()
+}
+
+const (
+	// quoteRawTextLimit 是 raw_message/日志里引用摘要的截断上限（保持原 300）。
+	quoteRawTextLimit = 300
+	// quoteSummaryTextLimit 是 message 里 quote_summary 文本段的截断上限，
+	// 防止引用超长合并转发转录时无限膨胀；截断会在 quoted 段标注。
+	quoteSummaryTextLimit = 2000
+)
+
+func truncateQuoteText(s string, max int) (string, bool) {
+	r := []rune(s)
+	if len(r) <= max {
+		return s, false
+	}
+	return string(r[:max]) + "…（引用内容过长，已截断）", true
 }
 
 // parseSceneExt 把 message_scene.ext 的 "k=v" 数组解析成 map。

@@ -102,6 +102,17 @@ type MsgElement struct {
 	MsgElements []MsgElement `json:"msg_elements"`
 }
 
+// ParallelMsgNode is one node in parallel_message.msg_nodes.
+type ParallelMsgNode struct {
+	Content     string `json:"content"`
+	MessageType int    `json:"message_type"`
+}
+
+// ParallelMessage mirrors message.parallel_message on quote events.
+type ParallelMessage struct {
+	MsgNodes []ParallelMsgNode `json:"msg_nodes"`
+}
+
 // MessageScene carries reference information.
 type MessageScene struct {
 	Source string   `json:"source"`
@@ -180,7 +191,11 @@ type MessageEvent struct {
 	Mentions         []User        `json:"mentions"`
 	ArkData          interface{}   `json:"ark_data"`
 	MsgElements      []MsgElement  `json:"msg_elements"`
-	Member           *struct {
+	// ParallelMessage is the platform's parallel preview of the quoted target:
+	// msg_nodes[].content/message_type preserve the original text/media type
+	// (msg_elements[].message_type stays the wrapper type 103 on real events).
+	ParallelMessage *ParallelMessage `json:"parallel_message,omitempty"`
+	Member          *struct {
 		User *User `json:"user"`
 	} `json:"member"`
 	// Nudge 是官方群聊戳一戳信息（message_type=104 / nudge）。官方仅向机器人
