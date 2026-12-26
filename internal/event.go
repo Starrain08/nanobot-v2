@@ -1106,11 +1106,13 @@ func quoteSummary(ev *MessageEvent) string {
 		// parallel_message preserves the target's original type; msg_elements[]
 		// often reports the wrapper type 103 instead.
 		fmt.Fprintf(&b, " type=%d", orig)
-		if len(quotedForwardTranscript(rawText(el.Content))) > 0 {
-			b.WriteString(" forward=1")
-		}
 	} else if el.MessageType != 0 {
 		fmt.Fprintf(&b, " type=%d", el.MessageType)
+	}
+	// mention_and_context pushes a recent merged-forward card in msg_elements
+	// without parallel_message; still mark the transcript as forward in logs.
+	if len(quotedForwardTranscript(rawText(el.Content))) > 0 {
+		b.WriteString(" forward=1")
 	}
 	if txt := rawText(el.Content); txt != "" {
 		txt, _ = truncateQuoteText(txt, quoteRawTextLimit)

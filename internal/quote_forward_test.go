@@ -410,3 +410,64 @@ func TestGroupAtEventForwardMetadataAndQuote(t *testing.T) {
 		t.Fatalf("only-at group forward quote = %v", q)
 	}
 }
+
+func atGroupTestEvent(t *testing.T, b *Bot, evID string, d map[string]interface{}) map[string]interface{} {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]interface{}{"id": evID, "op": 0, "s": 1, "t": "GROUP_AT_MESSAGE_CREATE", "d": d})
+	if err := b.Feed(raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range drainEvents(b) {
+		if m["post_type"] == "message" && m["message_type"] == "group" {
+			return m
+		}
+	}
+	t.Fatalf("no GROUP_AT event emitted for %s", evID)
+	return nil
+}
+
+func TestMentionAndContextForwardAndRecentTranscript(t *testing.T) {
+	b := newCapsTestBot(t)
+	// Real 2026-12-26 capture: in mention_and_context mode, a plain @ text after
+	// a merged-forward card arrives as GROUP_AT type=103; msg_elements[].content is
+	// the forward transcript tagged "[消息类型] 合并转发消息", with no parallel_message.
+	fwdCtx := atGroupTestEvent(t, b, "EV_CTX_FWD", map[string]interface{}{
+		"id": "MSG_CTX_FWD", "group_openid": "G_QF_CTX", "content": "  最近10条模式-@触发上下文",
+		"message_type": 103, "timestamp": "2026-12-26T17:07:58+08:00",
+		"author":        map[string]interface{}{"member_openid": "U1", "username": "空之梦"},
+		"message_scene": map[string]interface{}{"source": "default", "ext": []string{"msg_idx=REF_CTX_FWD", "ref_msg_idx=TMP_ctx_uuid"}},
+		"msg_elements":  []interface{}{map[string]interface{}{"content": "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n[消息类型] 合并转发消息\n[关联消息]\n--- 第1条 ---\n    [消息内容] 恢复全量接收-验证非at普通消息到达\n    [发送者] 空之梦\n"}},
+	})
+	if segs := msgSegments(fwdCtx); len(segs) == 0 || segs[0]["type"] != "at" {
+		t.Fatalf("GROUP_AT event must synthesize leading at segment for ZeroBot: %v", segs)
+	}
+	q := quotedSeg(fwdCtx)
+	if q == nil || q["resolved"] != "0" || q["is_forward"] != "1" || q["orig_type"] != nil {
+		t.Fatalf("context forward quoted = %v", q)
+	}
+	if fn, _ := q["forward_nodes"].(string); !strings.Contains(fn, "恢复全量接收-验证非at普通消息到达") || !strings.Contains(fn, "空之梦") {
+		t.Fatalf("context forward_nodes = %v", q["forward_nodes"])
+	}
+	if raw := fwdCtx["raw_message"].(string); !strings.Contains(raw, "forward=1") || !strings.Contains(raw, "恢复全量接收-验证非at普通消息到达") {
+		t.Fatalf("context forward raw_message = %q", raw)
+	}
+	// Context of plain recent messages uses a header-less "=== 消息 N ===" transcript;
+	// it must stay available as quote text without being mislabelled as a forward.
+	textCtx := atGroupTestEvent(t, b, "EV_CTX_TEXT", map[string]interface{}{
+		"id": "MSG_CTX_TEXT", "group_openid": "G_QF_CTX", "content": "  最近10条模式-二次@触发",
+		"message_type": 103, "timestamp": "2026-12-26T17:09:06+08:00",
+		"author":        map[string]interface{}{"member_openid": "U1", "username": "空之梦"},
+		"message_scene": map[string]interface{}{"source": "default", "ext": []string{"msg_idx=REF_CTX_TEXT", "ref_msg_idx=TMP_ctx_text_uuid"}},
+		"msg_elements":  []interface{}{map[string]interface{}{"content": "=== 消息 1 ===\n[消息内容] 最近10条模式-上下文A\n\n=== 消息 2 ===\n[消息内容] 最近10条模式-上下文B\n"}},
+	})
+	q2 := quotedSeg(textCtx)
+	if q2 == nil || q2["resolved"] != "0" || q2["is_forward"] != nil || q2["forward_nodes"] != nil {
+		t.Fatalf("recent text context quoted = %v", q2)
+	}
+	if summary := quoteSummaryText(t, textCtx); !strings.Contains(summary, "最近10条模式-上下文A") || !strings.Contains(summary, "最近10条模式-上下文B") {
+		t.Fatalf("recent text context summary = %q", summary)
+	}
+	if raw := textCtx["raw_message"].(string); !strings.Contains(raw, "最近10条模式-上下文A") || strings.Contains(raw, "forward=1") {
+		t.Fatalf("recent text context raw_message = %q", raw)
+	}
+}
