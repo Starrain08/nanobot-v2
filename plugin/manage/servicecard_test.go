@@ -96,3 +96,39 @@ func TestServiceCardHasBackground(t *testing.T) {
 		t.Fatalf("底部仍是纯灰底色")
 	}
 }
+
+// 服务列表图片（以及文本/按钮回调的文本版）必须按插件英文名 A–Z 排序展示，
+// 不能按插件注册优先级（例如 manager 永远排第一、base16384/cybercat 排末尾）。
+func TestOrderedServicesSortedByName(t *testing.T) {
+	in := []*ctrl.Control[*zero.Ctx]{
+		{Service: "manager"},
+		{Service: "base16384"},
+		{Service: "cybercat"},
+		{Service: "aifalse"},
+		{Service: "choose"},
+		{Service: "chat"},
+		{Service: "breakrepeat"},
+	}
+	got := orderedServices(in)
+	want := []string{"aifalse", "base16384", "breakrepeat", "chat", "choose", "cybercat", "manager"}
+	if len(got) != len(want) {
+		t.Fatalf("orderedServices len=%d, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		if got[i].Service != w {
+			t.Fatalf("orderedServices[%d]=%q, want %q (all=%v)", i, got[i].Service, w, serviceNames(got))
+		}
+	}
+	// 不修改原切片（/插件列表仍使用优先级顺序）。
+	if in[0].Service != "manager" {
+		t.Fatalf("orderedServices mutated input slice: %v", serviceNames(in))
+	}
+}
+
+func serviceNames(items []*ctrl.Control[*zero.Ctx]) []string {
+	out := make([]string, len(items))
+	for i, c := range items {
+		out[i] = c.Service
+	}
+	return out
+}

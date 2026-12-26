@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"fmt"
 	"image/png"
+	"sort"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -179,6 +180,21 @@ func collect() []*ctrl.Control[*zero.Ctx] {
 	return items
 }
 
+// orderedServices 返回按插件英文名 A–Z 排序的服务副本（大小写不敏感；同名忽略
+// 大小写时用原名兜底，保证顺序稳定）。collect() 本身保留 control 的优先级顺序，
+// 只有服务列表（图片/文本/按钮回调）需要按名称展示，不改变 /插件列表 的既有顺序。
+func orderedServices(items []*ctrl.Control[*zero.Ctx]) []*ctrl.Control[*zero.Ctx] {
+	out := append([]*ctrl.Control[*zero.Ctx](nil), items...)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := strings.ToLower(out[i].Service), strings.ToLower(out[j].Service)
+		if a == b {
+			return out[i].Service < out[j].Service
+		}
+		return a < b
+	})
+	return out
+}
+
 // helpPublic 是 /功能菜单、/插件菜单：所有群员可用，只给只读按钮。
 func helpPublic(ctx *zero.Ctx) {
 	if ctx.Event.GroupID == 0 {
@@ -279,7 +295,7 @@ func state(ctx *zero.Ctx) {
 // a text list instead of failing.
 // serviceText 是服务列表的文本版（按钮回调用；文字指令仍优先出图）。
 func serviceText(grp int64) string {
-	items := collect()
+	items := orderedServices(collect())
 	if len(items) == 0 {
 		return "还没有注册任何服务"
 	}
@@ -296,7 +312,7 @@ func serviceText(grp int64) string {
 }
 
 func serviceList(ctx *zero.Ctx) {
-	items := collect()
+	items := orderedServices(collect())
 	if len(items) == 0 {
 		ctx.SendChain(message.Text("还没有注册任何服务"))
 		return
