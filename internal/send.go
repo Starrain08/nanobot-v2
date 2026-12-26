@@ -777,6 +777,20 @@ func (b *Bot) SendC2C(ctx context.Context, userOID string, msg message.Message) 
 	return b.send(ctx, SceneC2C, userOID, msg)
 }
 
+// SendGroupPassiveText 用指定的入站消息 msg_id（例如戳一戳事件的 id）被动回复群文本。
+// 它不走"会话最新票据"选择，避免处理期间来了新普通消息时回复串到别的消息下。
+// 仅作兜底使用：平台可能对特定被动回复（如戳一戳）自动加 @，优先用主动文本。
+func (b *Bot) SendGroupPassiveText(ctx context.Context, groupOID, msgID, text string) (int64, error) {
+	if groupOID == "" || msgID == "" || text == "" {
+		return 0, fmt.Errorf("%w: empty passive text/ticket", ErrUnsupported)
+	}
+	if _, ok := b.win.TicketFor(msgID); !ok {
+		return 0, fmt.Errorf("%w: poke passive ticket unavailable", ErrNoReplyWindow)
+	}
+	post := &MessagePost{MsgType: 0, Content: escapeText(text)}
+	return b.deliver(ctx, SceneGroup, groupOID, post, msgID)
+}
+
 // SendGroupProactiveText 以纯主动消息发送一条群文本，不携带 msg_id/event_id，
 // 不消费任何被动票据。用于"被动回复会被平台自动加 @"的场景（例如戳一戳）。
 //

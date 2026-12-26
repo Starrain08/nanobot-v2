@@ -334,6 +334,9 @@ func (b *Bot) onGroupPoke(p *Payload, ev *MessageEvent, atBot bool) {
 		"group_id":    gid,
 		"target_id":   b.selfID,
 		"operator_id": uid,
+		// 仅供插件回退被动回复时精确对回这条戳一戳的票据，避免并发普通消息
+		// 抢占"会话最新票据"导致回复串到别的消息下面。
+		"poke_msg_id": ev.ID,
 	}, p)
 }
 

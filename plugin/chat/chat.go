@@ -62,6 +62,28 @@ func (a *aircon) set(gid int64, temp int, running bool) {
 	a.running[gid] = running
 }
 
+// pokeProactiveMiss 记录"主动消息不可用/被拒"的群，短时间冷却后重试。
+//
+// 戳一戳是可被动回复的事件，不能因为主动权限未开就卡住：首次查询/发送失败后
+// 直接走被动兜底，避免每次戳一戳都等一次 bot_state（最长 10s）或重复撞主动接口。
+// 若平台下发 allow_proactive_msg 变更事件把 Caps 置为 true，则以 Caps 为准立即恢复。
+var pokeProactiveMiss sync.Map // int64 groupID -> time.Time
+
+const pokeProactiveMissTTL = 5 * time.Minute
+
+func pokeProactiveCooling(gid int64) bool {
+	v, ok := pokeProactiveMiss.Load(gid)
+	if !ok {
+		return false
+	}
+	t, _ := v.(time.Time)
+	return time.Since(t) < pokeProactiveMissTTL
+}
+
+func markPokeProactiveMiss(gid int64) {
+	pokeProactiveMiss.Store(gid, time.Now())
+}
+
 func botName() string {
 	if len(zero.BotConfig.NickName) > 0 && zero.BotConfig.NickName[0] != "" {
 		return zero.BotConfig.NickName[0]
@@ -119,12 +141,34 @@ func init() {
 				// 频繁触发，不回复
 				return
 			}
+			gid := ctx.Event.GroupID
 			sent := false
-			if bot, ok := nb.BotOf(ctx.Event.SelfID); ok {
-				if groupOID, ok := bot.IDs().OID(ctx.Event.GroupID); ok && guard.ProactiveAllowed(ctx) {
+			bot, botOK := nb.BotOf(ctx.Event.SelfID)
+			groupOID, oidOK := "", false
+			if botOK {
+				groupOID, oidOK = bot.IDs().OID(gid)
+			}
+			if botOK && oidOK {
+				proactiveOK := false
+				if bot.Caps().Proactive(nb.SceneGroup, groupOID) {
+					// Caps 已确认允许（或收到 allow 变更事件置 true）：优先主动回复。
+					pokeProactiveMiss.Delete(gid)
+					proactiveOK = true
+				} else if !pokeProactiveCooling(gid) {
+					if guard.ProactiveAllowed(ctx) {
+						pokeProactiveMiss.Delete(gid)
+						proactiveOK = true
+					} else {
+						markPokeProactiveMiss(gid)
+					}
+				}
+				if proactiveOK {
 					c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 					if _, err := bot.SendGroupProactiveText(c, groupOID, reply); err != nil {
-						logrus.Debugf("[chat] 戳一戳主动回复失败（gid=%d），回退被动回复: %v", ctx.Event.GroupID, err)
+						// 主动发送被拒/失败（如 40034100/40034105）：短暂冷却，避免每次戳
+						// 都先撞一次主动接口再兜底；本条立即回退被动回复。
+						markPokeProactiveMiss(gid)
+						logrus.Debugf("[chat] 戳一戳主动回复失败（gid=%d），回退被动回复: %v", gid, err)
 					} else {
 						sent = true
 					}
@@ -132,9 +176,23 @@ func init() {
 				}
 			}
 			if !sent {
-				// 主动消息未允许 / 主动发送失败：使用基座为戳一戳建立的被动票据兜底。
+				// 主动消息未允许 / 主动发送失败：回退到基座为戳一戳建立的被动票据。
 				// 平台可能在客户端展示上自动加 @戳人者，但功能在无主动权限时仍可用。
-				ctx.SendChain(message.Text(reply))
+				//
+				// 优先用事件携带的 poke_msg_id 精确指定这张票据；只有通知没有携带
+				// poke_msg_id（旧事件/测试注入）时才退回 ctx.SendChain 的会话最新票据。
+				pokeMsgID := ctx.Event.RawEvent.Get("poke_msg_id").String()
+				if pokeMsgID == "" {
+					ctx.SendChain(message.Text(reply))
+					return
+				}
+				if botOK && oidOK {
+					c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					if _, err := bot.SendGroupPassiveText(c, groupOID, pokeMsgID, reply); err != nil {
+						logrus.Debugf("[chat] 戳一戳被动兜底回复失败（gid=%d）: %v", gid, err)
+					}
+					cancel()
+				}
 			}
 		})
 

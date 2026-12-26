@@ -6,14 +6,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FloatTech/NanoBot/v2/internal/fakeplatform"
 )
 
 func boolPtr(v bool) *bool { return &v }
 
 // feedNudge 构造官方群/单聊消息事件（message_type=104 + nudge）。
-func feedNudge(t *testing.T, h *harness, evtType, group, from, to string, toIsYou *bool, fromIsYou, fromBot bool) {
+func feedNudge(t *testing.T, h *harness, evtType, group, from, to string, toIsYou *bool, fromIsYou, fromBot bool) string {
 	t.Helper()
 	h.n++
+	pokeID := fmt.Sprintf("POKE_MSG_%d", h.n)
 	fromObj := map[string]interface{}{
 		"id": from, "member_openid": from, "user_openid": from,
 		"username": "戳友", "member_nickname": "戳友", "is_you": fromIsYou, "bot": fromBot,
@@ -23,7 +26,7 @@ func feedNudge(t *testing.T, h *harness, evtType, group, from, to string, toIsYo
 		toObj["is_you"] = *toIsYou
 	}
 	d := map[string]interface{}{
-		"id": fmt.Sprintf("POKE_MSG_%d", h.n), "content": "",
+		"id": pokeID, "content": "",
 		"timestamp": "2026-12-25T22:00:00+08:00", "message_type": 104,
 		"nudge": map[string]interface{}{"from": fromObj, "to": toObj, "action": "戳一戳"},
 	}
@@ -39,6 +42,7 @@ func feedNudge(t *testing.T, h *harness, evtType, group, from, to string, toIsYo
 	if err := h.bot.Feed(raw); err != nil {
 		t.Fatalf("feed nudge: %v", err)
 	}
+	return pokeID
 }
 
 func waitSentText(t *testing.T, h *harness, wait time.Duration) string {
@@ -104,7 +108,7 @@ func TestChatPokeFallsBackToPassiveWithoutProactive(t *testing.T) {
 	h.fp.DenyProactive = true
 	group := fmt.Sprintf("G_POKE_DENY_%d", time.Now().UnixNano())
 	h.say(t, group, "U_PRE", "打个招呼", false, 300*time.Millisecond)
-	feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
+	pokeID := feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
 	select {
 	case r := <-h.fp.Sent:
 		var body struct {
@@ -120,11 +124,143 @@ func TestChatPokeFallsBackToPassiveWithoutProactive(t *testing.T) {
 		if strings.Contains(body.Content, "@") {
 			t.Fatalf("被动兜底请求体本身也不应拼接 @: %q", body.Content)
 		}
-		if body.MsgID == "" {
-			t.Fatalf("未允许主动消息时应使用戳一戳被动票据回复（msg_id 不为空），实际 body: %s", r.Body)
+		if body.MsgID != pokeID {
+			t.Fatalf("被动兜底必须精确使用戳一戳票据 msg_id=%q，实际 %q (body=%s)", pokeID, body.MsgID, r.Body)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("未允许主动消息时戳一戳没有走被动兜底回复")
+	}
+}
+
+// 未允许主动消息时，首次查询 bot_state 得到 false 后应冷却：连续戳不应每次都打 bot_state，
+// 后续直接走被动兜底，避免非白名单/未授权群每次戳一戳都等待甚至超时。
+func TestChatPokeProactiveNegativeCache(t *testing.T) {
+	h := newHarness(t)
+	h.fp.DenyProactive = true
+	group := fmt.Sprintf("G_POKE_CACHE_%d", time.Now().UnixNano())
+	h.say(t, group, "U_PRE", "打个招呼", false, 300*time.Millisecond)
+	countState := func() int {
+		return h.fp.Count(func(r fakeplatform.Request) bool {
+			return r.Method == "GET" && r.Path == "/v2/groups/"+group+"/bot_state"
+		})
+	}
+	poke1 := feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+			MsgID   string `json:"msg_id"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		if body.MsgID != poke1 {
+			t.Fatalf("第 1 次戳一戳应走被动票据 %q，实际 %q", poke1, body.MsgID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("第 1 次戳一戳没有被动兜底回复")
+	}
+	if got := countState(); got != 1 {
+		t.Fatalf("第 1 次戳一戳应只查询一次 bot_state，实际 %d", got)
+	}
+	poke2 := feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+			MsgID   string `json:"msg_id"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		if body.MsgID != poke2 {
+			t.Fatalf("第 2 次戳一戳应走被动票据 %q，实际 %q", poke2, body.MsgID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("第 2 次戳一戳没有被动兜底回复")
+	}
+	if got := countState(); got != 1 {
+		t.Fatalf("冷却期内第 2 次戳一戳不应重复查询 bot_state，实际共 %d 次", got)
+	}
+}
+
+// 主动消息权限看似存在但平台发送被拒（如 40034105）：本条应立即回退精确的被动票据，
+// 且后续戳一戳进入冷却期，不再每次都先撞一次主动接口。
+func TestChatPokeFallsBackWhenProactiveSendRejected(t *testing.T) {
+	h := newHarness(t)
+	group := fmt.Sprintf("G_POKE_REJECT_%d", time.Now().UnixNano())
+	h.say(t, group, "U_PRE", "打个招呼", false, 300*time.Millisecond)
+	h.fp.SendInterceptor = func(attempts int, r fakeplatform.Request) *fakeplatform.SendResult {
+		var body struct {
+			MsgID   string `json:"msg_id"`
+			EventID string `json:"event_id"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		if body.MsgID == "" && body.EventID == "" {
+			return &fakeplatform.SendResult{Status: 200, Body: map[string]interface{}{
+				"err_code": 40034105, "message": "主动消息未授权",
+			}}
+		}
+		return nil
+	}
+	countState := func() int {
+		return h.fp.Count(func(r fakeplatform.Request) bool {
+			return r.Method == "GET" && r.Path == "/v2/groups/"+group+"/bot_state"
+		})
+	}
+	poke1 := feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			Content string `json:"content"`
+			MsgID   string `json:"msg_id"`
+		}
+		if err := json.Unmarshal(r.Body, &body); err != nil {
+			t.Fatalf("decode sent body: %v (%s)", err, r.Body)
+		}
+		if body.MsgID != poke1 {
+			t.Fatalf("主动被拒后应精确回退戳一戳票据 %q，实际 %q", poke1, body.MsgID)
+		}
+		if strings.Contains(body.Content, "@") {
+			t.Fatalf("被动兜底正文不应含 @: %q", body.Content)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("主动消息被拒后没有回退被动回复")
+	}
+	if got := countState(); got != 1 {
+		t.Fatalf("首次戳一戳应查询一次 bot_state，实际 %d", got)
+	}
+	if h.fp.Count(func(r fakeplatform.Request) bool {
+		var b struct {
+			MsgID   string `json:"msg_id"`
+			EventID string `json:"event_id"`
+		}
+		_ = json.Unmarshal(r.Body, &b)
+		return r.Method == "POST" && strings.HasSuffix(r.Path, "/messages") && b.MsgID == "" && b.EventID == ""
+	}) != 1 {
+		t.Fatalf("首次戳一戳应只尝试一次主动发送")
+	}
+	poke2 := feedNudge(t, h, "GROUP_MESSAGE_CREATE", group, "U_POKER", "BOT_OPENID", boolPtr(true), false, false)
+	select {
+	case r := <-h.fp.Sent:
+		var body struct {
+			MsgID string `json:"msg_id"`
+		}
+		_ = json.Unmarshal(r.Body, &body)
+		if body.MsgID != poke2 {
+			t.Fatalf("冷却期内第 2 次戳一戳应直接走被动票据 %q，实际 %q", poke2, body.MsgID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("第 2 次戳一戳没有被动兜底回复")
+	}
+	if got := countState(); got != 1 {
+		t.Fatalf("冷却期内不应重复查询 bot_state，实际共 %d 次", got)
+	}
+	if n := h.fp.Count(func(r fakeplatform.Request) bool {
+		var b struct {
+			MsgID   string `json:"msg_id"`
+			EventID string `json:"event_id"`
+		}
+		_ = json.Unmarshal(r.Body, &b)
+		return r.Method == "POST" && strings.HasSuffix(r.Path, "/messages") && b.MsgID == "" && b.EventID == ""
+	}); n != 1 {
+		t.Fatalf("冷却期内不应重复尝试主动发送，实际主动 POST 共 %d 次", n)
 	}
 }
 
