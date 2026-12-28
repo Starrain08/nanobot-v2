@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
+	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 )
 
@@ -242,5 +244,53 @@ func TestInteractionAckHookOverridesAutoOK(t *testing.T) {
 	case rec := <-fp.Acked:
 		t.Fatalf("unexpected second ack after hook override: %s", rec.Body)
 	case <-time.After(350 * time.Millisecond):
+	}
+}
+
+// 同一群快速连点多枚按钮时，每个 notice 事件必须携带自己的回调数据；
+// InteractionOf 只读当前事件 RawEvent，不受 LastInteraction 被后续点击覆盖影响。
+func TestInteractionOfReturnsCurrentEventData(t *testing.T) {
+	b, _ := newTestBot(t)
+	mk := func(outer, iid, data string) []byte {
+		raw, _ := json.Marshal(map[string]interface{}{
+			"id": outer, "op": 0, "s": 1, "t": "INTERACTION_CREATE",
+			"d": map[string]interface{}{
+				"id": iid, "type": 11, "scene": "group", "chat_type": 1,
+				"group_openid": "G_INT_RACE", "group_member_openid": "M_INT_RACE",
+				"timestamp": "2026-12-28T23:30:00+08:00",
+				"data": map[string]interface{}{"type": 11, "resolved": map[string]interface{}{
+					"button_data": data, "button_id": data,
+				}},
+			},
+		})
+		return raw
+	}
+	// 两枚相邻格子的按钮背靠背到达（E2 先到，E3 后到）。
+	if err := b.Feed(mk("EVT_RACE_E2", "INT_RACE_E2", "cell:E2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Feed(mk("EVT_RACE_E3", "INT_RACE_E3", "cell:E3")); err != nil {
+		t.Fatal(err)
+	}
+	raw1 := <-b.events
+	raw2 := <-b.events
+	for i, tc := range []struct {
+		raw  []byte
+		want string
+	}{{raw1, "cell:E2"}, {raw2, "cell:E3"}} {
+		ctx := &zero.Ctx{Event: &zero.Event{RawEvent: gjson.ParseBytes(tc.raw)}}
+		hit, ok := InteractionOf(ctx)
+		if !ok || hit.Data != tc.want {
+			t.Fatalf("事件 %d InteractionOf data=%q ok=%v, want %q（raw=%s）", i, hit.Data, ok, tc.want, tc.raw)
+		}
+	}
+	// LastInteraction 此时已被后一次点击覆盖为 E3；InteractionOf 仍应给出各事件自身数据。
+	gid := b.IDs().IID("group", "G_INT_RACE")
+	if hit, ok := b.LastInteraction(gid); !ok || hit.Data != "cell:E3" {
+		t.Fatalf("LastInteraction=%+v ok=%v, want latest cell:E3", hit, ok)
+	}
+	first := &zero.Ctx{Event: &zero.Event{RawEvent: gjson.ParseBytes(raw1)}}
+	if hit, ok := InteractionOf(first); !ok || hit.Data != "cell:E2" {
+		t.Fatalf("最新回调覆盖后，先到的 E2 事件被读成 %q", hit.Data)
 	}
 }

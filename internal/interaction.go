@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	zero "github.com/wdvxdr1123/ZeroBot"
 )
 
 // eventReplyTTL 是"用事件 id 做被动回复"的有效期。
@@ -191,6 +193,40 @@ type InteractionHit struct {
 	GID      int64     // 群（或私聊时的 0）
 	UID      int64     // 点击的用户
 	At       time.Time // 到达时间
+}
+
+// InteractionOf 返回 ctx 这条 notice 事件自身携带的按钮回调详情。
+//
+// 与 LastInteraction(gid) 的区别：后者按群只保留"最新一次"回调；同一群内
+// 用户快速连点多枚按钮（或两人同时验证）时，先到的 notice 可能晚于后一次
+// 回调被插件处理，再读 LastInteraction 就会读到后一枚按钮的 data/user_id。
+// 这里直接从合成 notice 事件的 RawEvent（data/button_id/user_id/group_id/
+// event_id/outer_event_id）读取，保证处理的是当前这次点击，无竞态。
+func InteractionOf(ctx *zero.Ctx) (InteractionHit, bool) {
+	if ctx == nil || ctx.Event == nil {
+		return InteractionHit{}, false
+	}
+	raw := ctx.Event.RawEvent
+	if raw.Get("notice_type").String() != "interaction" {
+		return InteractionHit{}, false
+	}
+	hit := InteractionHit{
+		ID:       raw.Get("event_id").String(),
+		EventID:  raw.Get("outer_event_id").String(),
+		ButtonID: raw.Get("button_id").String(),
+		Data:     raw.Get("data").String(),
+		GID:      raw.Get("group_id").Int(),
+		UID:      raw.Get("user_id").Int(),
+	}
+	if hit.ID == "" && hit.ButtonID == "" && hit.Data == "" {
+		return InteractionHit{}, false
+	}
+	if ts := raw.Get("time").Int(); ts > 0 {
+		hit.At = time.Unix(ts, 0)
+	} else {
+		hit.At = time.Now()
+	}
+	return hit, true
 }
 
 // LastInteraction 返回本群最近一次按钮回调的详情。

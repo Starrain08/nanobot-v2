@@ -63,7 +63,10 @@ func init() {
 			return
 		}
 		gid := ctx.Event.GroupID
-		hit, ok := bot.LastInteraction(gid)
+		hit, ok := nb.InteractionOf(ctx)
+		if !ok {
+			hit, ok = bot.LastInteraction(gid)
+		}
 		if !ok || !strings.HasPrefix(hit.Data, testmenu.Prefix) {
 			return // 不是测试模式的按钮
 		}

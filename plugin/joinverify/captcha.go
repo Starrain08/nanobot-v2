@@ -25,6 +25,10 @@ const (
 	rows  = 3
 	cellW = 156
 	cellH = 180
+	// starRadius 是手绘星号的半径；starPad 保证星号（含线宽）完整落在
+	// 手性碳原子中心所在的格子内，避免星号画到相邻格造成答案区域误判。
+	starRadius = 5.5
+	starPad    = starRadius + 3
 )
 
 // cellName 把 (行,列) 转成 A1..E3：列是字母 A..E，行是数字 1..3。
@@ -72,6 +76,48 @@ func cellOf(x, y float64) string {
 		r = rows - 1
 	}
 	return cellName(r, c)
+}
+
+// starCenter 返回手性碳 (x,y) 旁星号的中心。
+//
+// 星号原本简单偏移 (+13,-13)，当手性碳靠近格子右/上边缘时，星号会落进右边或
+// 上边的格子（例如手性碳在 E3 顶部，星号却画到了 E2），用户按看到的星号点
+// E2，但答案键按原子中心记的是 E3，表现为“点 E2 却记录/判定成 E3”。
+// 这里把星号夹紧在原子所属格子内部（留出星号半径和笔触余量），保证可见星号
+// 所在格与 Answer 键一致。
+func starCenter(x, y float64) (float64, float64) {
+	c := int(x) / cellW
+	r := int(y) / cellH
+	if c < 0 {
+		c = 0
+	}
+	if c >= cols {
+		c = cols - 1
+	}
+	if r < 0 {
+		r = 0
+	}
+	if r >= rows {
+		r = rows - 1
+	}
+	minX := float64(c*cellW) + starPad
+	maxX := float64((c+1)*cellW) - starPad
+	minY := float64(r*cellH) + starPad
+	maxY := float64((r+1)*cellH) - starPad
+	mx, my := x+13, y-13
+	if mx < minX {
+		mx = minX
+	}
+	if mx > maxX {
+		mx = maxX
+	}
+	if my < minY {
+		my = minY
+	}
+	if my > maxY {
+		my = maxY
+	}
+	return mx, my
 }
 
 // fallbackChallenge 是分子库不可用时的兜底题（保证流程不断）。
@@ -211,14 +257,9 @@ func render(m *molecule, rng *rand.Rand) *challenge {
 			continue
 		}
 		x, y := pt(idx)
-		mx, my := x+13, y-13
-		if mx > w-10 {
-			mx = x - 13
-		}
-		if my < 14 {
-			my = y + 18
-		}
-		sketchStar(dc, mx, my, 5.5, rng)
+		// 星号必须留在原子中心所在格内，避免可见标记跨格误导用户。
+		mx, my := starCenter(x, y)
+		sketchStar(dc, mx, my, starRadius, rng)
 		c := cellOf(x, y)
 		if c == "" {
 			continue

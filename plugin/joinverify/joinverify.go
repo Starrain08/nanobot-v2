@@ -634,14 +634,22 @@ func (p *plugin) keyboard(s *session, selfID int64) nb.Keyboard {
 // onInteraction 处理按钮点击。
 func (p *plugin) onInteraction(ctx *zero.Ctx) {
 	gid := ctx.Event.GroupID
-	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	// 必须用当前 notice 事件自带的回调数据：LastInteraction(gid) 只保留本群
+	// 最新一次点击，用户快速连点多枚格子时会被后一次覆盖（例如点 E2 的
+	// 处理协程读到 E3，导致选错格/丢格），多人同时验证时也会串人。
+	hit, ok := nb.InteractionOf(ctx)
 	if !ok {
-		return
+		// 兼容非标准事件构造（例如单测手工拼 ctx 没有 RawEvent 字段）。
+		bot, okBot := nb.BotOf(ctx.Event.SelfID)
+		if !okBot {
+			return
+		}
+		hit, ok = bot.LastInteraction(gid)
+		if !ok {
+			return
+		}
 	}
-	hit, ok := bot.LastInteraction(gid)
-	if !ok {
-		return
-	}
+	logrus.Debugf("[joinverify] 按钮回调 gid=%d uid=%d data=%q button_id=%q", gid, hit.UID, hit.Data, hit.ButtonID)
 	key := sessionKey{gid: gid, uid: hit.UID}
 	p.mu.Lock()
 	s, ok := p.sessions[key]
@@ -658,7 +666,21 @@ func (p *plugin) onInteraction(ctx *zero.Ctx) {
 	data := hit.Data
 	switch {
 	case strings.HasPrefix(data, "cell:"):
-		s.toggle(strings.TrimPrefix(data, "cell:"))
+		cell := strings.TrimPrefix(data, "cell:")
+		// 只接受当前题目的合法格子，避免旧题按钮/异常 data 污染选择集合。
+		if ch, _, _, _ := s.snapshot(); ch != nil {
+			valid := false
+			for _, c := range ch.Cells {
+				if c == cell {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return
+			}
+		}
+		s.toggle(cell)
 
 	case data == "reset":
 		s.clear()

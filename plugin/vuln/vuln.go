@@ -73,7 +73,10 @@ func init() {
 		if !ok {
 			return
 		}
-		hit, ok := bot.LastInteraction(ctx.Event.GroupID)
+		hit, ok := nb.InteractionOf(ctx)
+		if !ok {
+			hit, ok = bot.LastInteraction(ctx.Event.GroupID)
+		}
 		if !ok || !strings.HasPrefix(hit.Data, "vuln:pkgs:") {
 			return
 		}

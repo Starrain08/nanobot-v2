@@ -127,7 +127,10 @@ func registerMenuInteraction() {
 			return
 		}
 		gid := ctx.Event.GroupID
-		hit, ok := bot.LastInteraction(gid)
+		hit, ok := nb.InteractionOf(ctx)
+		if !ok {
+			hit, ok = bot.LastInteraction(gid)
+		}
 		if !ok || !strings.HasPrefix(hit.Data, menuPrefix) {
 			return // 不是管理菜单的按钮，交给别的插件
 		}

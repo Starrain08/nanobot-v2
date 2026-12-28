@@ -256,3 +256,49 @@ func TestJoinVerifyLeaveCancelsWithNotice(t *testing.T) {
 	}
 	t.Fatal("退群后群里没有收到取消提示")
 }
+
+// 同一群内快速连点相邻按钮（例如横排三个正确格需要连续点选）：每个回调必须
+// 按自己事件携带的 button_data 处理，不能被后一次点击的 LastInteraction 覆盖。
+func TestJoinVerifyRapidClicksUseOwnInteractionData(t *testing.T) {
+	h := newHarness(t)
+	if got := h.sayAs(t, "G_JV_RACE", "U_JV_RACE", "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+	// 清掉测试模式提示和题面消息。
+	for {
+		select {
+		case <-h.fp.Sent:
+			continue
+		case <-time.After(400 * time.Millisecond):
+		}
+		break
+	}
+	// 背靠背模拟快速点击：先重置（应回复“已清空选择”），紧接着换一题（应发新题）。
+	// 若处理第一个回调时读了被第二个覆盖的 LastInteraction，就会两项都变成换题，
+	// 收不到“已清空选择”。
+	interaction(t, h, "G_JV_RACE", "U_JV_RACE", "reset")
+	interaction(t, h, "G_JV_RACE", "U_JV_RACE", "next")
+	sawClear, sawChallenge := false, false
+	deadline := time.After(20 * time.Second)
+	for !sawClear || !sawChallenge {
+		select {
+		case r := <-h.fp.Sent:
+			var body map[string]interface{}
+			_ = json.Unmarshal(r.Body, &body)
+			txt, _ := body["content"].(string)
+			if md, ok := body["markdown"].(map[string]interface{}); ok {
+				if c, ok := md["content"].(string); ok {
+					txt += c
+				}
+			}
+			if strings.Contains(txt, "已清空选择") {
+				sawClear = true
+			}
+			if _, ok := body["keyboard"]; ok {
+				sawChallenge = true
+			}
+		case <-deadline:
+			t.Fatalf("快速连点 reset→next 未按各自事件处理：清空回复=%v 新题=%v", sawClear, sawChallenge)
+		}
+	}
+}
