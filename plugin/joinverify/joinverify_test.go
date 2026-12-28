@@ -39,3 +39,35 @@ func TestCancelOnLeaveAndStaleTimer(t *testing.T) {
 		t.Fatal("旧定时器不应删掉新会话")
 	}
 }
+
+// 提交分两段：第一次点「提交」只进入确认并回显已选格子，第二次才真正判卷；
+// 修改选择/重置会取消待确认状态。回显按格子顺序排序，便于用户核对残留选择。
+func TestSubmitConfirmStageAndSelectedFormat(t *testing.T) {
+	key := sessionKey{gid: 1, uid: 2}
+	s := newerSession(key)
+	if s.submitStage() {
+		t.Fatal("第一次提交应进入待确认而不是直接判卷")
+	}
+	if !s.submitStage() {
+		t.Fatal("第二次提交应确认判卷")
+	}
+	if s.submitStage() {
+		t.Fatal("判卷后 confirming 应复位，下一次提交重新进入确认")
+	}
+	// 有待确认时修改格子，应取消待确认。
+	s.submitStage()
+	s.toggle("E2")
+	if s.submitStage() {
+		t.Fatal("修改选择后应取消上一次待确认，首次提交只回显")
+	}
+	s.clear()
+	if s.submitStage() {
+		t.Fatal("reset/clear 后应取消待确认")
+	}
+	if got := formatSelectedCells(map[string]bool{"E2": true, "C2": true}); got != "C2、E2" {
+		t.Fatalf("已选回显排序/格式 = %q, want %q", got, "C2、E2")
+	}
+	if got := formatSelectedCells(nil); got != "（无）" {
+		t.Fatalf("空选择回显 = %q", got)
+	}
+}

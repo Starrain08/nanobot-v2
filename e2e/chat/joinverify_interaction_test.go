@@ -302,3 +302,58 @@ func TestJoinVerifyRapidClicksUseOwnInteractionData(t *testing.T) {
 		}
 	}
 }
+
+// 上一轮错选后不重置直接改选时，用户看不到已选集合，容易把残留格子一起提交。
+// 现在第一次「提交」只回显当前已选格子并要求再次确认；重置/改选会更新或取消待确认。
+func TestJoinVerifySubmitEchoesSelectionBeforeJudging(t *testing.T) {
+	h := newHarness(t)
+	if got := h.sayAs(t, "G_JV_CONFIRM", "U_JV_CONFIRM", "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+	for {
+		select {
+		case <-h.fp.Sent:
+			continue
+		case <-time.After(400 * time.Millisecond):
+		}
+		break
+	}
+	expectPrompt := func(contains string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case r := <-h.fp.Sent:
+				var body map[string]interface{}
+				_ = json.Unmarshal(r.Body, &body)
+				txt, _ := body["content"].(string)
+				if strings.Contains(txt, contains) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("未收到包含 %q 的回执", contains)
+			}
+		}
+	}
+	// 先选 E2、再误选 E3 后直接提交：第一次提交只回显，不判卷、不换题。
+	// 每次之间留一点间隔模拟真人依次点击；ZeroBot 各事件在独立 goroutine 处理，
+	// 纯毫秒级连续灌入可能被调度成不同顺序（与本测试要验证的确认逻辑无关）。
+	click := func(data string) {
+		t.Helper()
+		interaction(t, h, "G_JV_CONFIRM", "U_JV_CONFIRM", data)
+		time.Sleep(120 * time.Millisecond)
+	}
+	click("cell:E2")
+	click("cell:E3")
+	click("submit")
+	expectPrompt("当前已选：E2、E3")
+	// 点 E2 取消它后再点提交：回显应只剩余 E3，证明改选会取消待确认并重新回显。
+	click("cell:E2")
+	click("submit")
+	expectPrompt("当前已选：E3")
+	// 重置后直接提交：提示尚未选择。
+	click("reset")
+	expectPrompt("已清空选择")
+	click("submit")
+	expectPrompt("还没有选择任何格子")
+}

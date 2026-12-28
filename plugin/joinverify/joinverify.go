@@ -72,6 +72,9 @@ type session struct {
 	test     bool // 测试模式：失败/超时不踢人
 	muted    bool // 本次会话是否已成功施加加入禁言
 	timer    *time.Timer
+	// confirming 为 true 表示用户已点过一次「提交」、当前处于“展示已选格子等待确认”阶段。
+	// 避免误选/上一题残留格子未重置就继续选，导致直接消耗一次机会；也把当前选择明确列给用户。
+	confirming bool
 }
 
 // snapshot 返回当前题目与已选格子的拷贝（调用方无需持锁）。
@@ -96,6 +99,7 @@ func (s *session) expired() bool {
 func (s *session) toggle(cell string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.confirming = false
 	if s.selected[cell] {
 		delete(s.selected, cell)
 		return
@@ -108,6 +112,26 @@ func (s *session) clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.selected = map[string]bool{}
+	s.confirming = false
+}
+
+// submitStage 推进「提交」的两段式确认：
+// 第一次调用返回 false（进入待确认，不消耗机会），第二次调用返回 true（真正判卷）。
+func (s *session) submitStage() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.confirming {
+		s.confirming = false
+		return true
+	}
+	s.confirming = true
+	return false
+}
+
+func (s *session) cancelConfirm() {
+	s.mu.Lock()
+	s.confirming = false
+	s.mu.Unlock()
 }
 
 // bumpAttempt 增加一次机会消耗，返回剩余次数。
@@ -124,6 +148,7 @@ func (s *session) reseed(ch *challenge) {
 	defer s.mu.Unlock()
 	s.ch = ch
 	s.selected = map[string]bool{}
+	s.confirming = false
 	s.deadline = time.Now().Add(time.Duration(s.cfg.TimeoutSec) * time.Second)
 }
 
@@ -567,7 +592,8 @@ func (p *plugin) sendChallenge(ctx *zero.Ctx, s *session, intro string) bool {
 	text := fmt.Sprintf("%s欢迎 %s 加入本群，本群已开启验证。\n"+
 		"请选择图中**所有含手性碳的区域**，然后点「提交」。\n"+
 		"剩余约 **%d 秒**（自入群起算，换题不延长时间）；超时或验证失败将自动移出。"+
-		"您还可以更换 %d 次题目。\n\n%s\n\n"+
+		"您还可以更换 %d 次题目。\n"+
+		"选择不会自动覆盖：误点/改答案请先点「重置」；点「提交」会先列出当前已选格子供确认。\n\n%s\n\n"+
 		"提示：共有 **%d** 个正确区域。",
 		func() string {
 			if intro == "" {
@@ -689,6 +715,7 @@ func (p *plugin) onInteraction(ctx *zero.Ctx) {
 		sendText(ctx, "已清空选择。")
 
 	case data == "next":
+		s.cancelConfirm()
 		if left := s.bumpAttempt(); left < 0 {
 			p.fail(ctx, s, "更换次数已用完")
 			return
@@ -696,6 +723,18 @@ func (p *plugin) onInteraction(ctx *zero.Ctx) {
 		p.refresh(ctx, s, "已更换题目。")
 
 	case data == "submit":
+		_, selected, _, _ := s.snapshot()
+		if len(selected) == 0 {
+			s.cancelConfirm()
+			sendText(ctx, "还没有选择任何格子，请先点击图中的答案区域。")
+			return
+		}
+		if !s.submitStage() {
+			// 先回显当前选择：误点/旧选择未清时用户能在这里发现，点「重置」后重选，
+			// 不会因为直接判卷白白消耗一次机会。
+			sendText(ctx, fmt.Sprintf("当前已选：%s\n确认无误请再点一次「提交」；如需修改请点「重置」后重新选择。", formatSelectedCells(selected)))
+			return
+		}
 		p.judge(ctx, s)
 	}
 }
@@ -733,7 +772,7 @@ func (p *plugin) judge(ctx *zero.Ctx, s *session) {
 		p.fail(ctx, s, "验证失败")
 		return
 	} else {
-		p.refresh(ctx, s, fmt.Sprintf("答案不对。还剩 %d 次机会。", left))
+		p.refresh(ctx, s, fmt.Sprintf("答案不对。你选择了：%s。还剩 %d 次机会。", formatSelectedCells(selected), left))
 	}
 }
 
@@ -863,6 +902,20 @@ func (p *plugin) finish(s *session) {
 
 // rowsGrid 是网格行数（3 行）。
 const rowsGrid = rows
+
+// formatSelectedCells 按格子顺序（A1..E3）输出当前已选集合，用于提交确认/错误回显。
+func formatSelectedCells(selected map[string]bool) string {
+	out := make([]string, 0, len(selected))
+	for _, c := range allCells() {
+		if selected[c] {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return "（无）"
+	}
+	return strings.Join(out, "、")
+}
 
 func reply(ctx *zero.Ctx, format string, args ...interface{}) {
 	ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text(fmt.Sprintf(format, args...)))
