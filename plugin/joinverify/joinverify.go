@@ -649,7 +649,6 @@ func (p *plugin) onInteraction(ctx *zero.Ctx) {
 			return
 		}
 	}
-	logrus.Debugf("[joinverify] 按钮回调 gid=%d uid=%d data=%q button_id=%q", gid, hit.UID, hit.Data, hit.ButtonID)
 	key := sessionKey{gid: gid, uid: hit.UID}
 	p.mu.Lock()
 	s, ok := p.sessions[key]
@@ -658,6 +657,9 @@ func (p *plugin) onInteraction(ctx *zero.Ctx) {
 		// 点击者不是被验证的人（或会话已结束）：静默忽略，避免干扰。
 		return
 	}
+	// 记录原始回调字段，便于区分平台回传的 button_data/button_id 与点击意图
+	// （仅对存在验证会话的点击记录，避免刷其他菜单日志）。
+	logrus.Infof("[joinverify] 按钮回调 gid=%d uid=%d interaction=%s data=%q button_id=%q", gid, hit.UID, hit.ID, hit.Data, hit.ButtonID)
 	if s.expired() {
 		p.fail(ctx, s, "验证超时")
 		return
