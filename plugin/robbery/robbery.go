@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/FloatTech/AnimeAPI/wallet"
 	fcext "github.com/FloatTech/floatbox/ctxext"
@@ -43,7 +45,9 @@ type robberyRecord struct {
 
 func init() {
 	// 需要「接收所有消息」才能用：正文里 @ 的是别人，没开时消息根本到不了机器人。
-	guard.RequireRecvAll(`^打劫`)
+	// 只匹配真正的打劫指令（「打劫」完整指令、后跟空白/全角空格/数字目标），
+	// 不能写成 ^打劫 —— 否则“打劫结算的结果……”这类普通聊天会被 guard 误拦/插件误触发。
+	guard.RequireRecvAll(`^打劫(?:$|[\s　0-9])`)
 
 	var police robberyRepo
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
@@ -70,9 +74,7 @@ func init() {
 	// 用 textutil.Plain 忽略前置 @ 段再匹配：按钮「指令按钮」会填入
 	// "@机器人 打劫 123456"，官方协议下这是 [at(机器人)][text(打劫 ...)]，
 	// 旧的 ^打劫 正则/OnRegex 锚定在 CQ 字符串开头会匹配失败导致无响应。
-	engine.On("message", zero.OnlyGroup, func(ctx *zero.Ctx) bool {
-		return strings.HasPrefix(strings.TrimSpace(textutil.Plain(ctx)), "打劫")
-	}, getdb).SetBlock(true).Limit(ctxext.LimitByUser).
+	engine.On("message", zero.OnlyGroup, isRobberyCommand, getdb).SetBlock(true).Limit(ctxext.LimitByUser).
 		Handle(func(ctx *zero.Ctx) {
 			uid := ctx.Event.UserID
 			victimID := robberyTarget(ctx)
@@ -141,6 +143,50 @@ func init() {
 			ctx.SendChain(nb.MarkdownReplyTo(ctx, uid, "打劫成功，钱包增加："+strconv.Itoa(userIncrMoney)+wallet.GetWalletName()))
 			ctx.SendChain(nb.MarkdownReplyTo(ctx, victimID, "保险公司对您进行了赔付，您实际损失："+strconv.Itoa(victimDecrMoney)+wallet.GetWalletName()))
 		})
+}
+
+// isRobberyCommand 判断消息是否是打劫指令，而不是普通聊天里恰好出现关键词。
+//
+// 合法形式：
+//   - 完整指令「打劫」/「@机器人 打劫」（缺目标时提示“打劫谁？”）；
+//   - 「打劫 123456」「打劫123456」「打劫　123456」（数字目标，允许全角空格）；
+//   - 「打劫 @某人」「打劫 @某人 备注」（正文里有指向非机器人成员的 at 段）。
+//
+// 不匹配「打劫结算的结果……」「打劫是一种……」「打劫谁？」等普通句子：关键字
+// 后面既不是结束/空白/数字，也没有 @ 目标时必须返回 false。以前只做
+// strings.HasPrefix(..., "打劫")，导致所有以“打劫”开头的聊天都被误当指令。
+func isRobberyCommand(ctx *zero.Ctx) bool {
+	if ctx == nil || ctx.Event == nil {
+		return false
+	}
+	plain := strings.TrimSpace(textutil.Plain(ctx))
+	if !strings.HasPrefix(plain, "打劫") {
+		return false
+	}
+	rest := strings.TrimPrefix(plain, "打劫")
+	if rest == "" {
+		return true
+	}
+	rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
+	if rest == "" {
+		// 原文是「打劫 @某人」：textutil.Plain 丢掉 at 段后只剩尾随空格。
+		return true
+	}
+	first, _ := utf8.DecodeRuneInString(rest)
+	if first >= '0' && first <= '9' {
+		return true
+	}
+	// 允许「打劫 @某人 备注」这类带文字备注的 @ 指令；只看显式 @ 的非机器人目标。
+	for _, seg := range ctx.Event.Message {
+		if seg.Type != "at" {
+			continue
+		}
+		id, err := strconv.ParseInt(seg.Data["qq"], 10, 64)
+		if err == nil && id != 0 && id != ctx.Event.SelfID {
+			return true
+		}
+	}
+	return false
 }
 
 // robberyTarget 从消息里取出被打劫的人。
