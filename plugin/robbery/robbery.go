@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/FloatTech/AnimeAPI/wallet"
 	fcext "github.com/FloatTech/floatbox/ctxext"
@@ -27,7 +26,6 @@ import (
 	"github.com/wdvxdr1123/ZeroBot/message"
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
-	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 )
@@ -45,9 +43,11 @@ type robberyRecord struct {
 
 func init() {
 	// 需要「接收所有消息」才能用：正文里 @ 的是别人，没开时消息根本到不了机器人。
-	// 只匹配真正的打劫指令（「打劫」完整指令、后跟空白/全角空格/数字目标），
-	// 不能写成 ^打劫 —— 否则“打劫结算的结果……”这类普通聊天会被 guard 误拦/插件误触发。
-	guard.RequireRecvAll(`^打劫(?:$|[\s　0-9])`)
+	// 只匹配真正的打劫指令（完整「打劫」、仅跟 @ 目标、或仅跟纯数字目标）；
+	// 不能写成 ^打劫/前缀匹配 —— 否则“打劫结算……”或“打劫 @某人 备注”这类
+	// 普通聊天会被 guard 误拦/插件误触发。raw_message 中 @ 是 [CQ:at,...]。
+	const ws = `[\s　]*`
+	guard.RequireRecvAll(`^(?:\[CQ:at,[^\]]*\]` + ws + `)*打劫(?:` + ws + `(?:\[CQ:at,[^\]]*\]` + ws + `)*|` + ws + `[0-9]+` + ws + `)$`)
 
 	var police robberyRepo
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
@@ -147,46 +147,66 @@ func init() {
 
 // isRobberyCommand 判断消息是否是打劫指令，而不是普通聊天里恰好出现关键词。
 //
-// 合法形式：
-//   - 完整指令「打劫」/「@机器人 打劫」（缺目标时提示“打劫谁？”）；
-//   - 「打劫 123456」「打劫123456」「打劫　123456」（数字目标，允许全角空格）；
-//   - 「打劫 @某人」「打劫 @某人 备注」（正文里有指向非机器人成员的 at 段）。
+// 只接受以下严格形式（忽略前置 @机器人；@ 在官方事件里是独立 at 段）：
+//   - 裸「打劫」/「@机器人 打劫」——缺目标时提示“打劫谁？”；
+//   - 「打劫 123456」「打劫123456」「打劫　123456」——文本里只能有阿拉伯数字目标；
+//   - 「打劫 @某人」「@机器人 打劫 @某人」——只能 @ 目标，at 段后不能再跟任何
+//     非空白文字（“打劫 @某人 备注”属于普通聊天，必须返回 false）。
 //
-// 不匹配「打劫结算的结果……」「打劫是一种……」「打劫谁？」等普通句子：关键字
-// 后面既不是结束/空白/数字，也没有 @ 目标时必须返回 false。以前只做
-// strings.HasPrefix(..., "打劫")，导致所有以“打劫”开头的聊天都被误当指令。
+// 不匹配「打劫结算的结果……」「打劫是一种……」「打劫 你好」「打劫！」，也不匹配
+// 带备注的「打劫 @某人 备注」或「打劫 123456 备注」。
 func isRobberyCommand(ctx *zero.Ctx) bool {
 	if ctx == nil || ctx.Event == nil {
 		return false
 	}
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	if !strings.HasPrefix(plain, "打劫") {
-		return false
-	}
-	rest := strings.TrimPrefix(plain, "打劫")
-	if rest == "" {
-		return true
-	}
-	rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
-	if rest == "" {
-		// 原文是「打劫 @某人」：textutil.Plain 丢掉 at 段后只剩尾随空格。
-		return true
-	}
-	first, _ := utf8.DecodeRuneInString(rest)
-	if first >= '0' && first <= '9' {
-		return true
-	}
-	// 允许「打劫 @某人 备注」这类带文字备注的 @ 指令；只看显式 @ 的非机器人目标。
+	seen := false       // 是否已经读到「打劫」命令文本
+	sawTarget := false  // 命令后是否已有 at 段
+	digitsOnly := false // 文本里是否已有纯数字目标
 	for _, seg := range ctx.Event.Message {
-		if seg.Type != "at" {
-			continue
-		}
-		id, err := strconv.ParseInt(seg.Data["qq"], 10, 64)
-		if err == nil && id != 0 && id != ctx.Event.SelfID {
-			return true
+		switch seg.Type {
+		case "at":
+			if !seen {
+				continue // 前置 @机器人（或 @ 别人后再发指令）不参与正文
+			}
+			if digitsOnly || sawTarget {
+				return false // 已带数字目标或重复 @，不属于支持的打劫形式
+			}
+			sawTarget = true
+		case "text":
+			txt := seg.Data["text"]
+			if !seen {
+				txt = strings.TrimLeftFunc(txt, unicode.IsSpace)
+				if txt == "" {
+					continue // 前置空白文本段
+				}
+				if !strings.HasPrefix(txt, "打劫") {
+					return false
+				}
+				seen = true
+				txt = strings.TrimPrefix(txt, "打劫")
+			}
+			rest := strings.TrimFunc(txt, unicode.IsSpace)
+			if rest == "" {
+				continue
+			}
+			// 文本里只允许纯数字目标；@ 之后的任何文字（包括数字备注）都不允许。
+			if sawTarget {
+				return false
+			}
+			for _, r := range rest {
+				if r < '0' || r > '9' {
+					return false
+				}
+			}
+			digitsOnly = true
+		default:
+			// 命令后出现图片、表情、引用等其它段：不是纯打劫指令。
+			if seen {
+				return false
+			}
 		}
 	}
-	return false
+	return seen
 }
 
 // robberyTarget 从消息里取出被打劫的人。

@@ -1,9 +1,12 @@
 package casino_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FloatTech/NanoBot/v2/internal/fakeplatform"
 )
 
 // 普通聊天里出现「打劫」关键词不能被当成指令：
@@ -44,5 +47,40 @@ func TestRobberyOrdinarySentenceDoesNotTrigger(t *testing.T) {
 		if cmd != "打劫" && !strings.Contains(got, "太穷") {
 			t.Fatalf("打劫数字目标 %q 应命中穷人保护，实际: %q", cmd, got)
 		}
+	}
+}
+
+// @目标 后带任何文字（如“打劫 @某人 备注”）属于普通聊天，不能匹配打劫指令，
+// 也不能被 guard 当成需要全量消息的打劫命令拦截。
+func TestRobberyAtTargetWithRemarkIgnored(t *testing.T) {
+	checkNoReply := func(t *testing.T, h *harness, group string) {
+		t.Helper()
+		h.n++
+		msgID := fmt.Sprintf("MSG_RBR%d", h.n)
+		content := "打劫 <@" + h.u("U_RBR_TARGET") + "> 备注"
+		if err := h.bot.Feed(fakeplatform.EventAs(h.gid(group), h.u("U_RBR_SEND"), "member", content, msgID)); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.recv(content, 700*time.Millisecond); got != "" {
+			t.Fatalf("「%s」被错误匹配为指令，回复: %q", content, got)
+		}
+	}
+	// 未开全量消息：不能触发 guard，也不能触发打劫插件。
+	hOff := newHarness(t)
+	checkNoReply(t, hOff, "G_RBR_OFF")
+	// 已开全量消息：不能触发插件“打劫谁？”或真正执行打劫。
+	hOn := newHarness(t)
+	hOn.markRecvAll(t, "G_RBR_ON")
+	checkNoReply(t, hOn, "G_RBR_ON")
+	// 对照：不带备注的「打劫 @某人」仍是指令。
+	hOn.n++
+	content := "打劫 <@" + hOn.u("U_RBR_TARGET") + ">"
+	if err := hOn.bot.Feed(fakeplatform.EventAs(hOn.gid("G_RBR_ON"), hOn.u("U_RBR_SEND"), "member", content, fmt.Sprintf("MSG_RBR_OK%d", hOn.n))); err != nil {
+		t.Fatal(err)
+	}
+	if got := hOn.recv(content, 5*time.Second); got == "" {
+		t.Fatal("不带备注的「打劫 @某人」应正常响应")
+	} else if strings.Contains(got, "备注") {
+		t.Fatalf("正常 @ 指令回复异常: %q", got)
 	}
 }
