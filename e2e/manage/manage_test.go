@@ -179,17 +179,28 @@ func TestPluginListShowsRegisteredServices(t *testing.T) {
 	h := newHarness(t)
 	defer h.close()
 
-	got := h.say("G1", "U_ADMIN", "admin", "/插件列表")
-	if got == "" {
+	body := h.sayBody("G1", "U_ADMIN", "admin", "/插件列表")
+	if body == nil {
 		t.Fatal("no reply")
 	}
-	for _, want := range []string{"base16384", "choose", "chrev", "breakrepeat"} {
+	if mt, _ := body["msg_type"].(float64); int(mt) != 2 {
+		t.Fatalf("插件列表应以 markdown 消息(msg_type=2)返回: %#v", body)
+	}
+	if c, _ := body["content"].(string); c != "" {
+		t.Fatalf("markdown 消息 content 必须为空: %q", c)
+	}
+	md, _ := body["markdown"].(map[string]interface{})
+	got, _ := md["content"].(string)
+	if got == "" {
+		t.Fatal("no markdown reply")
+	}
+	for _, want := range []string{"## 插件列表", "```text", "base16384", "choose", "chrev", "breakrepeat", "✅", "```"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("插件列表 missing %q:\n%s", want, got)
 		}
 	}
-	if !strings.Contains(got, "✅") && !strings.Contains(got, "⛔") {
-		t.Fatalf("list should show enabled state:\n%s", got)
+	if !strings.Contains(got, "✅ 已启用  ⛔ 本群已禁用") {
+		t.Fatalf("插件列表缺少启停状态图例:\n%s", got)
 	}
 }
 
@@ -502,8 +513,15 @@ func (h *harness) sayFullAs(group, user, role, text string) string {
 	case r := <-h.fp.Sent:
 		var body map[string]interface{}
 		_ = json.Unmarshal(r.Body, &body)
-		c, _ := body["content"].(string)
-		return c
+		if c, _ := body["content"].(string); c != "" {
+			return c
+		}
+		if m, ok := body["markdown"].(map[string]interface{}); ok {
+			if c, _ := m["content"].(string); c != "" {
+				return c
+			}
+		}
+		return ""
 	case <-time.After(5 * time.Second):
 		return ""
 	}

@@ -173,6 +173,11 @@ func registerMenuInteraction() {
 		if err != nil {
 			text = "执行失败：" + err.Error()
 		}
+		if action == "list" {
+			// 插件列表使用 Markdown 代码块展示，与 /插件列表 文字指令保持一致。
+			replyEventMarkdown(ctx, hit.EventID, text)
+			return
+		}
 		replyEvent(ctx, hit.EventID, text)
 	})
 }
@@ -212,11 +217,23 @@ func replyEvent(ctx *zero.Ctx, eventID, text string) {
 	})
 }
 
+// replyEventMarkdown 用 event_id 被动回复 Markdown（按钮回调的只读信息页）。
+func replyEventMarkdown(ctx *zero.Ctx, eventID, md string) {
+	if eventID == "" || ctx.Event.GroupID == 0 {
+		ctx.SendChain(nb.MarkdownSegment(md))
+		return
+	}
+	ctx.SendGroupMessage(ctx.Event.GroupID, []message.Segment{
+		nb.EventReplySegment(eventID),
+		nb.MarkdownSegment(md),
+	})
+}
+
 // menuAction 执行一个按钮对应的动作，返回要回复的文本。
 func menuAction(ctx *zero.Ctx, bot *nb.Bot, gid, uid int64, action string) (string, error) {
 	switch action {
 	case "list":
-		return pluginListText(gid), nil
+		return pluginListMarkdown(gid), nil
 	case "services":
 		return serviceText(gid), nil
 	case "events":

@@ -244,25 +244,33 @@ func help(ctx *zero.Ctx) {
 }
 
 func list(ctx *zero.Ctx) {
-	ctx.SendChain(message.Text(pluginListText(scope(ctx))))
+	ctx.SendChain(nb.MarkdownSegment(pluginListMarkdown(scope(ctx))))
 }
 
-// pluginListText 生成"插件列表"文本（文字指令与按钮共用）。
-func pluginListText(grp int64) string {
+// pluginListMarkdown 生成"插件列表" Markdown（文字指令与按钮回调共用）：
+// 清单放在 text 代码块内，便于手机端对齐查看。
+func pluginListMarkdown(grp int64) string {
 	items := collect()
 	if len(items) == 0 {
 		return "还没有注册任何插件"
 	}
+	maxw := 0
+	for _, c := range items {
+		if n := len(c.Service); n > maxw {
+			maxw = n
+		}
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "插件 %d 个：\n", len(items))
+	b.WriteString("## 插件列表\n\n```text\n")
+	fmt.Fprintf(&b, "插件 %d 个：\n\n", len(items))
 	for _, c := range items {
 		mark := "✅"
 		if !c.IsEnabledIn(grp) {
 			mark = "⛔"
 		}
-		fmt.Fprintf(&b, "%s %s — %s\n", mark, c.Service, orDash(c.Options.Brief))
+		fmt.Fprintf(&b, "%s %-*s — %s\n", mark, maxw, c.Service, orDash(c.Options.Brief))
 	}
-	b.WriteString("\n✅ 已启用  ⛔ 本群已禁用")
+	b.WriteString("\n✅ 已启用  ⛔ 本群已禁用\n```")
 	return b.String()
 }
 
