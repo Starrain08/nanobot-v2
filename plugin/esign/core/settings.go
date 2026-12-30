@@ -20,25 +20,42 @@ const (
 
 	DefaultTTLSeconds int64 = 86400 // 24 小时
 	MaxTTLSeconds     int64 = 30 * 24 * 3600
+
+	ExternalIndependent = "independent" // 独立：仅本插件可验签的自定义信封
+	ExternalCompatible  = "compatible"  // 兼容：输出标准 detached 签名 + SPKI PEM 公钥，可外部验证
 )
 
 // ScopeSettings 是群聊/私聊作用域内的签名安全设置。
 type ScopeSettings struct {
-	HashAlg    string `json:"hash_alg,omitempty"`
-	Prehash    string `json:"prehash,omitempty"`
-	KeyTrust   string `json:"key_trust,omitempty"`
-	Replay     string `json:"replay,omitempty"`
-	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+	HashAlg        string `json:"hash_alg,omitempty"`
+	Prehash        string `json:"prehash,omitempty"`
+	KeyTrust       string `json:"key_trust,omitempty"`
+	Replay         string `json:"replay,omitempty"`
+	TTLSeconds     int64  `json:"ttl_seconds,omitempty"`
+	ExternalCompat string `json:"external_compat,omitempty"`
 }
 
 // DefaultScopeSettings 返回默认设置。
 func DefaultScopeSettings() ScopeSettings {
 	return ScopeSettings{
-		HashAlg:    HashSHA256,
-		Prehash:    PrehashLegacy,
-		KeyTrust:   KeyTrustStrict,
-		Replay:     ReplayStrict,
-		TTLSeconds: DefaultTTLSeconds,
+		HashAlg:        HashSHA256,
+		Prehash:        PrehashLegacy,
+		KeyTrust:       KeyTrustStrict,
+		Replay:         ReplayStrict,
+		TTLSeconds:     DefaultTTLSeconds,
+		ExternalCompat: ExternalIndependent,
+	}
+}
+
+// NormalizeExternalCompat 规范化外部兼容设置。
+func NormalizeExternalCompat(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "independent", "独立", "本插件", "plugin":
+		return ExternalIndependent, nil
+	case "compatible", "兼容", "external", "外部兼容":
+		return ExternalCompatible, nil
+	default:
+		return "", fmt.Errorf("不支持的外部兼容选项 %q（可选：独立 / 兼容）", s)
 	}
 }
 
@@ -110,7 +127,15 @@ func (s *ScopeSettings) Normalize() error {
 	if ttl < 60 || ttl > MaxTTLSeconds {
 		return fmt.Errorf("有效期需要在 60 秒到 %d 天之间", MaxTTLSeconds/86400)
 	}
-	s.HashAlg, s.Prehash, s.KeyTrust, s.Replay, s.TTLSeconds = h, pre, trust, replay, ttl
+	compatMode, err := NormalizeExternalCompat(s.ExternalCompat)
+	if err != nil {
+		if strings.TrimSpace(s.ExternalCompat) == "" {
+			compatMode = def.ExternalCompat
+		} else {
+			return err
+		}
+	}
+	s.HashAlg, s.Prehash, s.KeyTrust, s.Replay, s.TTLSeconds, s.ExternalCompat = h, pre, trust, replay, ttl, compatMode
 	return nil
 }
 

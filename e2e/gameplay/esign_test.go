@@ -669,3 +669,81 @@ func TestEsignSettingsTrustReplayAndPrehash(t *testing.T) {
 		t.Fatalf("expired signature should be rejected: %q", got)
 	}
 }
+
+// 外部兼容设置：兼容模式下公钥为标准 SPKI PEM、.sig 为标准原始二进制签名；
+// 独立模式恢复插件 JSON 信封/JSON 公钥。
+func TestEsignExternalCompatibleSetting(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_EXT_" + suffix
+	admin := "U_ESIGN_EXT_" + suffix
+	data := []byte("external compatible e2e payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/doc.bin" {
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	att := []esignAttachment{{ContentType: "file", Filename: "doc.bin", URL: srv.URL + "/doc.bin", Size: len(data)}}
+
+	// 成员不能修改
+	got := esignSayWaitRole(t, h, group, admin, "member", "签名设置 外部兼容 兼容", nil, "只有群管理员")
+	// 管理员切到兼容
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 外部兼容 兼容", nil, "签名设置已更新")
+	if !strings.Contains(got, "兼容") || !strings.Contains(got, "外部验证器") {
+		t.Fatalf("compat setting reply unexpected: %q", got)
+	}
+	got = esignSayWait(t, h, group, admin, "签名设置", nil, "当前签名设置")
+	if !strings.Contains(got, "外部兼容：兼容") {
+		t.Fatalf("settings view missing compat: %q", got)
+	}
+	// 生成密钥：公钥附件应为 SPKI PEM
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名密钥生成 ed25519 外部兼容", nil, "签名密钥已生成")
+	if !strings.Contains(got, "标准 SPKI PEM 公钥") || !strings.Contains(got, "[media]") {
+		t.Fatalf("compatible keygen should mention PEM and attach pub: %q", got)
+	}
+	keyID := keyIDRE.FindString(got)
+	if keyID == "" {
+		t.Fatalf("no key id: %q", got)
+	}
+	// 兼容模式签名：.sig 为原始二进制签名
+	esignFeedRole(t, h, group, admin, "admin", "文件签名 "+keyID, att)
+	got = esignCollectUntil(t, h, "签名成功（外部兼容）", 30*time.Second)
+	for _, want := range []string{"外部兼容签名（external）", "标准原始二进制 detached 签名", "SPKI PEM", "[media]", "Ed25519/ML-DSA/SLH-DSA 为原始文件字节的 pure 签名"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("compatible sign reply missing %q: %q", want, got)
+		}
+	}
+	sigID := sigIDRE.FindString(got)
+	if sigID == "" {
+		t.Fatalf("compat sign missing sig id: %q", got)
+	}
+	// 插件仍可按签名编号验签（服务端保存的元数据/信任/时间/重放检查继续生效）
+	esignFeedRole(t, h, group, admin, "admin", "文件验签 "+sigID, att)
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "外部兼容签名（external）") {
+		t.Fatalf("plugin verify external envelope unexpected: %q", got)
+	}
+	// 导出公钥：兼容模式下为 PEM
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名公钥 "+keyID, nil, "公钥导出")
+	if !strings.Contains(got, "标准 SPKI PEM 公钥") {
+		t.Fatalf("compatible public key export should be PEM: %q", got)
+	}
+	// 切回独立模式：公钥导出回到插件 JSON 格式
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 外部兼容 独立", nil, "签名设置已更新")
+	if !strings.Contains(got, "独立") || !strings.Contains(got, "仅本插件验签") {
+		t.Fatalf("independent setting reply unexpected: %q", got)
+	}
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名公钥 "+keyID, nil, "公钥导出")
+	if !strings.Contains(got, "插件独立格式公钥 JSON") {
+		t.Fatalf("independent public key export should be JSON: %q", got)
+	}
+	// 独立模式签名：.sig 恢复插件 JSON 信封
+	esignFeedRole(t, h, group, admin, "admin", "文件签名 "+keyID, att)
+	got = esignCollectUntil(t, h, "签名成功", 30*time.Second)
+	if !strings.Contains(got, "流式哈希签名（hash）") || strings.Contains(got, "签名成功（外部兼容）") {
+		t.Fatalf("independent sign after switch unexpected: %q", got)
+	}
+}

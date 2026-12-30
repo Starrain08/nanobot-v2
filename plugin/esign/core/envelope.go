@@ -23,8 +23,9 @@ const (
 
 	DigestDomain = "nanobot-filesign/v1"
 
-	ModeHash = "hash"
-	ModeFile = "file"
+	ModeHash     = "hash"
+	ModeFile     = "file"
+	ModeExternal = "external" // 外部兼容：Signature 是标准算法对原始文件字节的签名（无插件元数据签名）
 )
 
 // Envelope 是自包含的分离式签名信封（可保存为 .sig 文件）。
@@ -166,10 +167,14 @@ func (e *Envelope) EffectiveMode() string {
 	if e == nil {
 		return ModeHash
 	}
-	if strings.ToLower(strings.TrimSpace(e.Mode)) == ModeFile {
+	switch strings.ToLower(strings.TrimSpace(e.Mode)) {
+	case ModeExternal:
+		return ModeExternal
+	case ModeFile:
 		return ModeFile
+	default:
+		return ModeHash
 	}
-	return ModeHash
 }
 
 // EffectiveHashAlg 返回内容摘要算法：旧信封或空值按 sha256 处理。
@@ -272,8 +277,8 @@ func ParseEnvelope(data []byte) (*Envelope, *Algorithm, []byte, []byte, error) {
 	if !legacy && env.Format != EnvelopeFormat {
 		return nil, nil, nil, nil, fmt.Errorf("不支持的签名文件格式: %q", env.Format)
 	}
-	if env.Mode != ModeHash && env.Mode != ModeFile {
-		return nil, nil, nil, nil, fmt.Errorf("不支持的签名模式: %q（支持 hash / file）", env.Mode)
+	if env.Mode != ModeHash && env.Mode != ModeFile && env.Mode != ModeExternal {
+		return nil, nil, nil, nil, fmt.Errorf("不支持的签名模式: %q（支持 hash / file / external）", env.Mode)
 	}
 	if env.Prehash != PrehashLegacy && env.Prehash != PrehashStandard {
 		return nil, nil, nil, nil, fmt.Errorf("不支持的 prehash 模式: %q（支持 legacy / standard）", env.Prehash)
@@ -377,7 +382,7 @@ func SignArtifact(p SignParams) (*Envelope, error) {
 	}
 	mode := strings.ToLower(strings.TrimSpace(p.Mode))
 	if mode != ModeHash && mode != ModeFile {
-		return nil, fmt.Errorf("不支持的签名模式 %q", p.Mode)
+		return nil, fmt.Errorf("不支持的签名模式 %q（外部兼容模式请使用 SignExternal）", p.Mode)
 	}
 	pre, err := NormalizePrehash(p.Prehash)
 	if err != nil {
@@ -581,6 +586,17 @@ func VerifyArtifact(env *Envelope, data []byte, actualHash string, actualSize in
 	}
 	res.ContentMatch = true
 	if !res.MetadataMatch {
+		return res, nil
+	}
+	if checked.Mode == ModeExternal {
+		if data == nil {
+			return res, errors.New("外部兼容模式需要完整文件内容")
+		}
+		ok, err := externalVerify(checked.Algorithm, pub, data, sig, checked.HashAlg)
+		if err != nil {
+			return res, err
+		}
+		res.CryptoValid = ok
 		return res, nil
 	}
 	manifest := checked.ManifestBytes()

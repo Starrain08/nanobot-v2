@@ -229,10 +229,14 @@ func sendFile(ctx *zero.Ctx, name string, data []byte) {
 }
 
 func modeDisplay(mode string) string {
-	if mode == core.ModeFile {
+	switch mode {
+	case core.ModeFile:
 		return "整文件签名（file）"
+	case core.ModeExternal:
+		return "外部兼容签名（external）"
+	default:
+		return "流式哈希签名（hash）"
 	}
-	return "流式哈希签名（hash）"
 }
 
 func prehashDisplay(p string) string {
@@ -327,6 +331,9 @@ func helpText() string {
 		"   签名设置 密钥信任 严格|首次信任|宽松\n"+
 		"   签名设置 重放保护 开启|关闭\n"+
 		"   签名设置 有效期 24h\n"+
+		"   签名设置 外部兼容 独立|兼容\n"+
+		"      独立：.sig 是插件自定义 v2 JSON 信封，仅本插件可验签；\n"+
+		"      兼容：.sig 是标准原始二进制签名，.pub 是标准 SPKI PEM 公钥（PUBLIC KEY），外部工具可用「原文件 + .sig + .pub」验签。\n"+
 		"   签名设置 信任指纹 <指纹> [密钥编号] / 信任密钥 <密钥编号> / 取消信任 <指纹|密钥编号> / 信任列表（个人信任，任何人可用）\n"+
 		"2) 生成密钥：签名密钥生成 <算法> [标签]\n"+
 		"   私钥只保存在机器人私有目录，不会发到聊天；公钥以 .pub 文件附回。\n"+
@@ -370,8 +377,12 @@ func canChangeScopeSettings(ctx *zero.Ctx) bool {
 }
 
 func settingsSummary(scope int64, cfg core.ScopeSettings) string {
-	return fmt.Sprintf("当前签名设置（作用域 %d）：\n- 摘要算法：%s（%s）\n- Prehash 模式：%s（%s）\n- 密钥信任策略：%s\n- 重放保护：%s\n- 签名有效期：%d 秒（%s）\n",
-		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, prehashDisplay(cfg.Prehash), cfg.Prehash, trustDisplay(cfg.KeyTrust), replayDisplay(cfg.Replay), cfg.TTLSeconds, (time.Duration(cfg.TTLSeconds) * time.Second).String())
+	ext := "独立（仅本插件验签，v2 JSON 信封 + JSON 公钥）"
+	if cfg.ExternalCompat == core.ExternalCompatible {
+		ext = "兼容（外部验证器可用：原始二进制 .sig + SPKI PEM .pub）"
+	}
+	return fmt.Sprintf("当前签名设置（作用域 %d）：\n- 摘要算法：%s（%s）\n- Prehash 模式：%s（%s）\n- 密钥信任策略：%s\n- 重放保护：%s\n- 签名有效期：%d 秒（%s）\n- 外部兼容：%s\n",
+		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, prehashDisplay(cfg.Prehash), cfg.Prehash, trustDisplay(cfg.KeyTrust), replayDisplay(cfg.Replay), cfg.TTLSeconds, (time.Duration(cfg.TTLSeconds) * time.Second).String(), ext)
 }
 
 func handleSettings(ctx *zero.Ctx, rest string) {
@@ -392,7 +403,8 @@ func handleSettings(ctx *zero.Ctx, rest string) {
 			"- 签名设置 prehash 兼容|标准\n" +
 			"- 签名设置 密钥信任 严格|首次信任|宽松\n" +
 			"- 签名设置 重放保护 开启|关闭\n" +
-			"- 签名设置 有效期 24h\n")
+			"- 签名设置 有效期 24h\n" +
+			"- 签名设置 外部兼容 独立|兼容\n")
 		if ctx.Event.GroupID != 0 {
 			b.WriteString("（以上修改需要群管理员或超管；私聊中本人即可修改）\n")
 		}
@@ -548,6 +560,16 @@ func handleSettings(ctx *zero.Ctx, rest string) {
 			return
 		}
 		cfg.TTLSeconds = int64(d / time.Second)
+	case "外部兼容", "兼容外部", "external", "compat":
+		if !needArg(2) {
+			return
+		}
+		mode, merr := core.NormalizeExternalCompat(fields[1])
+		if merr != nil {
+			replyError(ctx, "%v", merr)
+			return
+		}
+		cfg.ExternalCompat = mode
 	default:
 		reply(ctx, "无法识别的设置项。发送「签名设置」查看全部选项和示例。")
 		return
@@ -560,6 +582,29 @@ func handleSettings(ctx *zero.Ctx, rest string) {
 }
 
 // ---------- 密钥管理 ----------
+
+// publicKeyExportData 根据当前作用域的外部兼容设置，导出公钥文件内容。
+// 独立模式：插件 JSON（含算法/编号/指纹）；兼容模式：标准 SPKI PEM PUBLIC KEY。
+func publicKeyExportData(ctx *zero.Ctx, rec *core.KeyRecord) (data []byte, desc string, err error) {
+	cfg, cfgErr := getStore().GetSettings(scopeIDForCtx(ctx))
+	if cfgErr == nil && cfg.ExternalCompat == core.ExternalCompatible {
+		pub, derr := base64.StdEncoding.DecodeString(rec.PublicKey)
+		if derr != nil {
+			return nil, "", derr
+		}
+		pemData, perr := core.MarshalPublicKeyPEM(rec.Algorithm, pub)
+		if perr != nil {
+			return nil, "", perr
+		}
+		return pemData, "标准 SPKI PEM 公钥（PUBLIC KEY）", nil
+	}
+	pubFile := core.PublicKeyFileFromRecord(rec)
+	jsonData, jerr := json.MarshalIndent(pubFile, "", "  ")
+	if jerr != nil {
+		return nil, "", jerr
+	}
+	return append(jsonData, '\n'), "插件独立格式公钥 JSON（含元数据）", nil
+}
 
 func handleGenerateKey(ctx *zero.Ctx, rest string) {
 	fields := strings.Fields(rest)
@@ -589,14 +634,14 @@ func handleGenerateKey(ctx *zero.Ctx, rest string) {
 		return
 	}
 	pubFile := core.PublicKeyFileFromRecord(rec)
-	data, err := json.MarshalIndent(pubFile, "", "  ")
+	data, pubDesc, err := publicKeyExportData(ctx, rec)
 	if err != nil {
 		replyError(ctx, "编码公钥文件失败：%v", err)
 		return
 	}
-	reply(ctx, fmt.Sprintf("签名密钥已生成\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n\n私钥仅保存在机器人私有目录，不会发送到聊天中；公钥已自动加入你的个人信任列表。\n公钥文件见下方附件（%s.pub）。",
-		rec.KeyID, alg.Display, alg.ID, orNone(rec.Label), pubFile.Fingerprint, rec.KeyID))
-	sendFile(ctx, rec.KeyID+".pub", append(data, '\n'))
+	reply(ctx, fmt.Sprintf("签名密钥已生成\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n\n私钥仅保存在机器人私有目录，不会发送到聊天中；公钥已自动加入你的个人信任列表。\n公钥文件格式：%s，见下方附件（%s.pub）。",
+		rec.KeyID, alg.Display, alg.ID, orNone(rec.Label), pubFile.Fingerprint, pubDesc, rec.KeyID))
+	sendFile(ctx, rec.KeyID+".pub", data)
 }
 
 func handleListKeys(ctx *zero.Ctx) {
@@ -642,7 +687,7 @@ func handlePublicKey(ctx *zero.Ctx, rest string) {
 		return
 	}
 	pubFile := core.PublicKeyFileFromRecord(rec)
-	data, err := json.MarshalIndent(pubFile, "", "  ")
+	data, pubDesc, err := publicKeyExportData(ctx, rec)
 	if err != nil {
 		replyError(ctx, "编码公钥文件失败：%v", err)
 		return
@@ -652,9 +697,9 @@ func handlePublicKey(ctx *zero.Ctx, rest string) {
 	if alg != nil {
 		name = alg.Display
 	}
-	reply(ctx, fmt.Sprintf("公钥导出\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n\n公钥文件见下方附件；公钥可公开分享，私钥不会随公钥导出。\n别人信任该公钥：签名设置 信任指纹 %s %s",
-		rec.KeyID, name, rec.Algorithm, orNone(rec.Label), pubFile.Fingerprint, pubFile.Fingerprint, rec.KeyID))
-	sendFile(ctx, rec.KeyID+".pub", append(data, '\n'))
+	reply(ctx, fmt.Sprintf("公钥导出\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n公钥格式：%s\n\n公钥文件见下方附件；公钥可公开分享，私钥不会随公钥导出。\n兼容模式公钥为 SPKI PEM（PUBLIC KEY），可被外部验签工具读取。\n别人信任该公钥：签名设置 信任指纹 %s %s",
+		rec.KeyID, name, rec.Algorithm, orNone(rec.Label), pubFile.Fingerprint, pubDesc, pubFile.Fingerprint, rec.KeyID))
+	sendFile(ctx, rec.KeyID+".pub", data)
 }
 
 func orNone(s string) string {
@@ -824,7 +869,7 @@ func normalizeAttachmentMediaType(a nb.Attachment) string {
 }
 
 func limitForMode(mode string) int64 {
-	if mode == core.ModeFile && wholeFileMaxBytes > 0 && wholeFileMaxBytes < maxFileBytes {
+	if (mode == core.ModeFile || mode == core.ModeExternal) && wholeFileMaxBytes > 0 && wholeFileMaxBytes < maxFileBytes {
 		return wholeFileMaxBytes
 	}
 	return maxFileBytes
@@ -837,6 +882,7 @@ type signJob struct {
 	hashAlg   string
 	prehash   string
 	ttlSecond int64
+	external  bool
 }
 
 func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
@@ -901,27 +947,35 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 		replyError(ctx, "%v", err)
 		return
 	}
-	limit := limitForMode(opts.mode)
-	if int64(att.Size) > limit {
-		replyError(ctx, "%s文件过大：%d 字节（当前模式上限 %d MiB）。", modeDisplay(opts.mode), att.Size, limit>>20)
-		return
-	}
 	cfg, err := getStore().GetSettings(scopeIDForCtx(ctx))
 	if err != nil {
 		replyError(ctx, "读取签名设置失败：%v", err)
 		return
 	}
+	external := cfg.ExternalCompat == core.ExternalCompatible
+	mode := opts.mode
+	if external {
+		mode = core.ModeExternal
+	}
+	limit := limitForMode(mode)
+	if int64(att.Size) > limit {
+		replyError(ctx, "%s文件过大：%d 字节（当前模式上限 %d MiB）。", modeDisplay(mode), att.Size, limit>>20)
+		return
+	}
 	fileName := cleanFileName(att.Filename)
 	mediaType := normalizeAttachmentMediaType(att)
-	mode := opts.mode
-	job := signJob{mode: mode, hashAlg: cfg.HashAlg, prehash: cfg.Prehash, ttlSecond: cfg.TTLSeconds}
+	job := signJob{mode: mode, hashAlg: cfg.HashAlg, prehash: cfg.Prehash, ttlSecond: cfg.TTLSeconds, external: external}
 	alg, _ := core.Lookup(rec.Algorithm)
 	algName := rec.Algorithm
 	if alg != nil {
 		algName = alg.Display
 	}
+	prehashLabel := prehashDisplay(job.prehash)
+	if external {
+		prehashLabel = "不适用（外部兼容使用算法标准 pure / 标准哈希签名）"
+	}
 	reply(ctx, fmt.Sprintf("已受理签名任务\n任务模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n文件：%s（%s）\n\n正在下载到临时缓存并在后台签名，完成后返回签名结果和 .sig 附件，并自动删除临时文件。",
-		modeDisplay(mode), hashDisplay(job.hashAlg), prehashDisplay(job.prehash), algName, rec.Algorithm, rec.KeyID, fileName, mediaType))
+		modeDisplay(mode), hashDisplay(job.hashAlg), prehashLabel, algName, rec.Algorithm, rec.KeyID, fileName, mediaType))
 	started = true
 	recCopy := *rec
 	go func() {
@@ -951,7 +1005,22 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 		IssuedAt: now, ExpiresAt: now + job.ttlSecond, Nonce: nonce,
 	}
 	var env *core.Envelope
-	if job.mode == core.ModeFile {
+	if job.mode == core.ModeExternal {
+		wholeFileSem <- struct{}{}
+		func() {
+			defer func() { <-wholeFileSem }()
+			data, rerr := os.ReadFile(tmpPath)
+			if rerr != nil {
+				err = rerr
+				return
+			}
+			env, err = core.SignExternal(rec, fileName, mediaType, job.hashAlg, data, now, now+job.ttlSecond, nonce)
+		}()
+		if err != nil {
+			replyError(ctx, "后台签名失败：%v", err)
+			return
+		}
+	} else if job.mode == core.ModeFile {
 		wholeFileSem <- struct{}{}
 		func() {
 			defer func() { <-wholeFileSem }()
@@ -979,7 +1048,13 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 		replyError(ctx, "保存签名失败：%v", err)
 		return
 	}
-	sigData, err := core.MarshalEnvelope(env)
+	var sigData []byte
+	if env.EffectiveMode() == core.ModeExternal {
+		// 外部兼容：.sig 直接是标准原始二进制签名，不含插件 JSON 信封。
+		sigData, err = base64.StdEncoding.DecodeString(env.Signature)
+	} else {
+		sigData, err = core.MarshalEnvelope(env)
+	}
 	if err != nil {
 		replyError(ctx, "编码签名文件失败：%v", err)
 		return
@@ -989,8 +1064,13 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 	if alg != nil {
 		algName = alg.Display
 	}
-	reply(ctx, fmt.Sprintf("签名成功\n签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n\n已签入元数据清单（文件名/媒体类型/大小/摘要/算法/指纹/时间/nonce）；临时缓存已删除。\n签名文件见下方附件（%s）。\n验签：附带/引用原文件或图片发送「文件验签 %s」。",
-		sigRec.SigID, modeDisplay(env.EffectiveMode()), hashDisplay(env.HashAlg), prehashDisplay(env.Prehash), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, env.Digest, fmtUnix(env.IssuedAt), fmtUnix(env.ExpiresAt), env.Nonce, sigFileDisplayName(fileName), sigRec.SigID))
+	if env.EffectiveMode() == core.ModeExternal {
+		reply(ctx, fmt.Sprintf("签名成功（外部兼容）\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内部摘要（%s）：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n\n外部兼容输出：\n- 签名文件 %s：标准原始二进制 detached 签名（无插件 JSON 包装）。\n- 公钥文件 %s.pub（用「签名公钥 %s」导出）：标准 SPKI PEM 公钥（PUBLIC KEY）。\n- 验证：用外部工具按算法标准用「原文件 + .sig + .pub」验证。Ed25519/ML-DSA/SLH-DSA 为原始文件字节的 pure 签名；ECDSA/RSA-PSS 使用 %s 对原文件做标准哈希签名。\n- 外部验证器只验证原文件签名；元数据/有效期/信任/重放仍由本插件在「文件验签 %s」时检查。\n- 临时缓存已删除。",
+			sigRec.SigID, modeDisplay(env.EffectiveMode()), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, hashDisplay(env.HashAlg), env.Digest, fmtUnix(env.IssuedAt), fmtUnix(env.ExpiresAt), env.Nonce, sigFileDisplayName(fileName), env.KeyID, env.KeyID, hashDisplay(env.HashAlg), sigRec.SigID))
+	} else {
+		reply(ctx, fmt.Sprintf("签名成功\n签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n\n已签入元数据清单（文件名/媒体类型/大小/摘要/算法/指纹/时间/nonce）；临时缓存已删除。\n签名文件见下方附件（%s）。\n验签：附带/引用原文件或图片发送「文件验签 %s」。",
+			sigRec.SigID, modeDisplay(env.EffectiveMode()), hashDisplay(env.HashAlg), prehashDisplay(env.Prehash), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, env.Digest, fmtUnix(env.IssuedAt), fmtUnix(env.ExpiresAt), env.Nonce, sigFileDisplayName(fileName), sigRec.SigID))
+	}
 	sendFile(ctx, sigFileDisplayName(fileName), sigData)
 }
 
@@ -1034,7 +1114,11 @@ func handleImport(ctx *zero.Ctx, rest string) {
 	}
 	rec, err := getStore().ImportEnvelope(uid, data)
 	if err != nil {
-		replyError(ctx, "导入签名失败：%v", err)
+		hint := ""
+		if !strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+			hint = "\n提示：外部兼容模式生成的 .sig 是标准原始二进制签名，不是插件 JSON 信封，无法用「签名导入」；请让发送方切换为「独立」模式重新签名，或直接用外部验证工具验证。"
+		}
+		replyError(ctx, "导入签名失败：%v%s", err, hint)
 		return
 	}
 	alg, _ := core.Lookup(rec.Algorithm)
@@ -1125,8 +1209,12 @@ func handleVerify(ctx *zero.Ctx, rest string) {
 	}
 	fileName := cleanFileName(att.Filename)
 	mediaType := normalizeAttachmentMediaType(att)
+	preLabel := prehashDisplay(rec.Envelope.EffectivePrehash())
+	if mode == core.ModeExternal {
+		preLabel = "不适用（外部兼容使用算法标准 pure / 标准哈希签名）"
+	}
 	reply(ctx, fmt.Sprintf("已受理验签任务\n签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n签名算法：%s\n本次文件：%s（%s）\n\n正在下载到临时缓存并在后台按元数据/信任/时间/重放策略校验，完成后返回结果并自动删除临时文件。",
-		rec.SigID, modeDisplay(mode), hashDisplay(rec.Envelope.EffectiveHashAlg()), prehashDisplay(rec.Envelope.EffectivePrehash()), rec.Algorithm, fileName, mediaType))
+		rec.SigID, modeDisplay(mode), hashDisplay(rec.Envelope.EffectiveHashAlg()), preLabel, rec.Algorithm, fileName, mediaType))
 	started = true
 	recCopy := *rec
 	job := verifyJob{scopeID: scopeIDForCtx(ctx), cfg: cfg, actualName: fileName, mediaType: mediaType}
@@ -1149,7 +1237,7 @@ func runVerifyJob(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, att nb.At
 	defer os.Remove(tmpPath)
 
 	var res core.VerifyFlags
-	if mode == core.ModeFile {
+	if mode == core.ModeFile || mode == core.ModeExternal {
 		wholeFileSem <- struct{}{}
 		func() {
 			defer func() { <-wholeFileSem }()
