@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -745,5 +746,83 @@ func TestEsignExternalCompatibleSetting(t *testing.T) {
 	got = esignCollectUntil(t, h, "签名成功", 30*time.Second)
 	if !strings.Contains(got, "流式哈希签名（hash）") || strings.Contains(got, "签名成功（外部兼容）") {
 		t.Fatalf("independent sign after switch unexpected: %q", got)
+	}
+}
+
+// 签名帮助应返回原生 Markdown（msg_type=2）：标题/引用列表 + 可点击的
+// <qqbot-cmd-input> 文本交互标签，并附带快捷指令按钮键盘。
+func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_HELP_" + suffix
+	user := "U_ESIGN_HELP_" + suffix
+	esignFeed(t, h, group, user, "签名帮助", nil)
+	var rBody []byte
+	select {
+	case r := <-h.fp.Sent:
+		rBody = r.Body
+	case <-time.After(10 * time.Second):
+		t.Fatal("签名帮助没有回复")
+	}
+	var out struct {
+		MsgType  int    `json:"msg_type"`
+		Content  string `json:"content"`
+		Markdown struct {
+			Content string `json:"content"`
+		} `json:"markdown"`
+		Keyboard json.RawMessage `json:"keyboard"`
+	}
+	if err := json.Unmarshal(rBody, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.MsgType != 2 {
+		t.Fatalf("签名帮助应以 markdown 消息(msg_type=2)发送，实际 msg_type=%d body=%s", out.MsgType, string(rBody))
+	}
+	if out.Content != "" {
+		t.Fatalf("markdown 消息的 content 必须为空: %q", out.Content)
+	}
+	md := out.Markdown.Content
+	for _, want := range []string{"# 文件签名帮助", "## 常用指令", "## 设置指令", "## 说明", "> 1. <qqbot-cmd-input ", `reference="false"`} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("签名帮助 markdown 缺少 %q:\n%s", want, md)
+		}
+	}
+	// text/show 按官方要求 urlencode；解码后应是可点击的中文指令。
+	tagRE := regexp.MustCompile(`<qqbot-cmd-input text="([^"]+)" show="([^"]+)" reference="false" />`)
+	tags := tagRE.FindAllStringSubmatch(md, -1)
+	if len(tags) < 20 {
+		t.Fatalf("文本交互指令标签数量不足: %d\n%s", len(tags), md)
+	}
+	showSeen := false
+	for _, m := range tags {
+		text, err1 := url.QueryUnescape(m[1])
+		show, err2 := url.QueryUnescape(m[2])
+		if err1 != nil || err2 != nil || text == "" || show == "" {
+			t.Fatalf("指令标签 urlencode 非法: %v %v %q", err1, err2, m)
+		}
+		if len([]rune(text)) > 100 || len([]rune(show)) > 100 {
+			t.Fatalf("指令标签超出平台 100 字符限制: text=%q show=%q", text, show)
+		}
+		if strings.Contains(show, "文件签名") {
+			showSeen = true
+		}
+	}
+	if !showSeen {
+		t.Fatalf("未找到文件签名指令标签: %q", md)
+	}
+	if len(out.Keyboard) == 0 || string(out.Keyboard) == "null" {
+		t.Fatal("群聊签名帮助应附带快捷按钮键盘")
+	}
+	kb := string(out.Keyboard)
+	for _, label := range []string{"文件签名", "文件验签", "签名算法", "签名设置", "签名帮助"} {
+		if !strings.Contains(kb, label) {
+			t.Fatalf("键盘缺少按钮 %q: %s", label, kb)
+		}
+	}
+	// 其他指令仍正常响应。
+	esignFeed(t, h, group, user, "签名算法", nil)
+	got := esignCollectUntil(t, h, "支持的签名算法", 10*time.Second)
+	if !strings.Contains(got, "ed25519") {
+		t.Fatalf("签名算法 reply unexpected: %q", got)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -304,7 +305,7 @@ func dispatch(ctx *zero.Ctx) {
 	}
 	switch cmd.name {
 	case "签名帮助":
-		reply(ctx, helpText())
+		sendHelp(ctx)
 	case "签名算法":
 		reply(ctx, algorithmText())
 	case "签名设置":
@@ -328,37 +329,81 @@ func dispatch(ctx *zero.Ctx) {
 	case "签名详情":
 		handleDetail(ctx, cmd.rest)
 	default:
-		reply(ctx, helpText())
+		sendHelp(ctx)
 	}
 }
 
-func helpText() string {
-	return fmt.Sprintf("【文件/图片签名】\n"+
-		"一、常用指令\n"+
-		"  文件签名 [密钥编号] [序号] [整文件]   附带或引用文件/图片，后台签名\n"+
-		"  文件验签 <签名编号> [序号]           附带或引用文件/图片，自动按信封模式校验\n"+
-		"  签名密钥生成 <算法> [标签]            私钥保存在服务端，返回密钥编号与 .pub 公钥\n"+
-		"  签名算法                               查看全部算法 ID\n"+
-		"  签名密钥列表 / 签名公钥 <密钥编号> / 签名密钥删除 <密钥编号>\n"+
-		"  签名导入 [序号] / 签名详情 <签名编号>\n"+
-		"\n二、设置指令（签名设置 [查看]）\n"+
-		"  签名设置 哈希算法 SHA-256|SHA-384|SHA-512\n"+
-		"  签名设置 prehash 兼容|标准            标准=HashML-DSA / HashSLH-DSA / Ed25519ph\n"+
-		"  签名设置 密钥信任 严格|首次信任|宽松\n"+
-		"  签名设置 重放保护 开启|关闭\n"+
-		"  签名设置 有效期 24h\n"+
-		"  签名设置 外部兼容 独立|兼容\n"+
-		"  签名设置 信任指纹 <指纹> [密钥编号]\n"+
-		"  签名设置 信任密钥 <本地密钥编号>\n"+
-		"  签名设置 取消信任 <指纹|密钥编号>\n"+
-		"  签名设置 信任列表\n"+
-		"\n三、要点\n"+
-		"  - 独立模式：.sig 为插件 v2 JSON 信封，.pub 为插件 JSON 公钥，仅本插件可验签，元数据/有效期/防重放均生效。\n"+
-		"  - 兼容模式：.sig 为标准原始二进制签名，.pub 为标准 SPKI PEM 公钥，外部工具可用「原文件 + .sig + .pub」验签；插件元数据/有效期/防重放仍只在机器人按编号验签时检查。\n"+
-		"  - 自己生成的密钥自动信任；外部公钥需先核对指纹并用「签名设置 信任指纹」信任。\n"+
-		"  - 群聊修改设置需管理员/超管；个人信任列表任何人可操作。多附件会列出清单并提示序号。\n"+
-		"  - 限制：流式哈希 ≤ %d MiB，整文件/兼容模式 ≤ %d MiB，.sig 导入 ≤ %d MiB；并发 %d，下载超时 %s；语音/视频暂不支持。",
-		maxFileBytes>>20, wholeFileMaxBytes>>20, MaxSignatureFileBytes>>20, cap(jobSlots), downloadTimeout)
+// cmdInputTag 生成官方 markdown 文本交互标签：点击后把 text 填入输入框，
+// 用户可继续补充参数再发送。text/show 参数按官方要求进行 urlencode。
+func cmdInputTag(text, show string) string {
+	if show == "" {
+		show = text
+	}
+	return `<qqbot-cmd-input text="` + url.QueryEscape(text) + `" show="` + url.QueryEscape(show) + `" reference="false" />`
+}
+
+func sendHelp(ctx *zero.Ctx) {
+	md := nb.MarkdownSegment(helpMarkdown())
+	if ctx.Event.GroupID != 0 {
+		kb := nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
+			nb.ButtonRow("文件签名", "文件验签"),
+			nb.ButtonRow("签名算法", "签名设置", "签名帮助"),
+		}}}
+		ctx.SendChain(md, nb.KeyboardSegment(kb))
+		return
+	}
+	ctx.SendChain(md)
+}
+
+// helpMarkdown 用原生 Markdown + 文本交互指令标签返回帮助。
+func helpMarkdown() string {
+	var b strings.Builder
+	b.WriteString("# 文件签名帮助\n\n")
+	b.WriteString("按类别列出全部指令；点击蓝色指令可填入输入框，补充参数后发送。\n\n")
+	b.WriteString("## 常用指令\n\n")
+	common := []struct {
+		text, show, desc string
+	}{
+		{"文件签名 ", "文件签名 [密钥编号] [序号] [整文件]", "附带/引用文件或图片，后台签名（默认流式哈希）"},
+		{"整文件签名 ", "整文件签名 [密钥编号] [序号]", "整文件 raw 签名 + 元数据签名"},
+		{"文件验签 ", "文件验签 <签名编号> [序号]", "附带/引用文件或图片，验签"},
+		{"签名导入 ", "签名导入 [序号]", "导入独立模式的 .sig 签名文件"},
+		{"签名算法", "签名算法", "查看全部算法 ID"},
+		{"签名密钥生成 ", "签名密钥生成 <算法> [标签]", "生成签名密钥（私钥只保存在机器人）"},
+		{"签名密钥列表", "签名密钥列表", "查看自己的密钥与公钥指纹"},
+		{"签名公钥 ", "签名公钥 <密钥编号>", "导出公钥文件（独立=JSON，兼容=SPKI PEM）"},
+		{"签名密钥删除 ", "签名密钥删除 <密钥编号>", "删除自己的密钥（历史签名仍可验签）"},
+		{"签名详情 ", "签名详情 <签名编号>", "查看签名的算法、元数据与时间"},
+		{"签名设置", "签名设置 [查看]", "查看/修改安全选项与个人信任列表"},
+	}
+	for i, c := range common {
+		fmt.Fprintf(&b, "> %d. %s · %s\n", i+1, cmdInputTag(c.text, c.show), c.desc)
+	}
+	b.WriteString("\n## 设置指令\n\n")
+	settings := []struct {
+		text, show, desc string
+	}{
+		{"签名设置 哈希算法 ", "签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "新签名的摘要算法"},
+		{"签名设置 prehash ", "签名设置 prehash 兼容|标准", "标准=HashML-DSA / HashSLH-DSA / Ed25519ph"},
+		{"签名设置 密钥信任 ", "签名设置 密钥信任 严格|首次信任|宽松", "验签时的公钥信任策略"},
+		{"签名设置 重放保护 ", "签名设置 重放保护 开启|关闭", "同一签名只能成功使用一次"},
+		{"签名设置 有效期 ", "签名设置 有效期 24h", "v2 签名有效期"},
+		{"签名设置 外部兼容 ", "签名设置 外部兼容 独立|兼容", "兼容=输出标准原始 .sig 与 SPKI PEM 公钥"},
+		{"签名设置 信任指纹 ", "签名设置 信任指纹 <指纹> [密钥编号]", "个人信任一个外部公钥指纹"},
+		{"签名设置 信任密钥 ", "签名设置 信任密钥 <本地密钥编号>", "个人信任一个本地密钥"},
+		{"签名设置 取消信任 ", "签名设置 取消信任 <指纹|密钥编号>", "从个人信任列表移除"},
+		{"签名设置 信任列表", "签名设置 信任列表", "查看个人信任的公钥"},
+	}
+	for i, c := range settings {
+		fmt.Fprintf(&b, "> %d. %s · %s\n", i+1, cmdInputTag(c.text, c.show), c.desc)
+	}
+	b.WriteString("\n## 说明\n\n")
+	b.WriteString("- 文件/图片与指令放在同一条消息，或引用刚发送的附件消息发送指令。\n")
+	b.WriteString("- 多个附件会列出清单，请按提示在指令末尾加序号。\n")
+	b.WriteString("- 修改群设置需要群管理员或超管；个人信任列表任何用户可操作。\n")
+	b.WriteString("- 独立模式仅本插件可验签；兼容模式可用「原文件 + 原始 .sig + SPKI PEM .pub」在外部工具验签。\n")
+	b.WriteString("- 语音/视频暂不参与签名。\n")
+	return b.String()
 }
 
 func algorithmText() string {
