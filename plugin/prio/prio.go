@@ -59,6 +59,7 @@ var controlServices = map[string]bool{
 	"base16384":   true,
 	"chat":        true,
 	"dish":        true,
+	"esign":       true,
 	"feedback":    true,
 	"fortune":     true,
 	"funny":       true,
