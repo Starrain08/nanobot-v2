@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 
@@ -24,7 +22,6 @@ import (
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
-	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 )
@@ -46,7 +43,7 @@ func getRandomCpStory() (cs cpstory) {
 
 func init() {
 	// 需要「接收所有消息」才能用：正文里 @ 的是别人，没开时消息根本到不了机器人。
-	guard.RequireRecvAll(`^组cp(?:$|[\s　]|\[CQ:)`)
+	guard.RequireRecvAll(`^组cp`)
 
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
 		DisableOnDefault: false,
@@ -84,15 +81,15 @@ func init() {
 	//
 	// 官方协议下，群消息只有"@机器人"或"开了接收所有消息"才会送到机器人；
 	// 所以普通群里的正确用法是「@机器人 组cp @甲 @乙」，这里两个都支持。
-	engine.On("message", isGroupCpCommand, zero.OnlyGroup, getdb).SetBlock(true).
+	engine.OnRegex(`^组cp\s*(.*)$`, zero.OnlyGroup, getdb).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
 			var gong, shou string
 			if ids := atIDs(ctx); len(ids) >= 2 {
 				gong = nameOf(ctx, ids[0])
 				shou = nameOf(ctx, ids[1])
 			} else {
-				args := strings.Fields(cpArgs(ctx, "组cp"))
-				if len(args) >= 2 {
+				matched := ctx.State["regex_matched"].([]string)
+				if args := strings.Fields(matched[1]); len(args) >= 2 {
 					gong, shou = args[0], args[1]
 				}
 			}
@@ -105,59 +102,17 @@ func init() {
 			ctx.SendChain(message.Text(fillStory(getRandomCpStory(), gong, shou)))
 		})
 
-	// 磕cp 名字1 名字2：关键字后必须是结尾或空白，避免“磕cp是什么意思”等普通聊天误触发。
-	engine.On("message", isKeCpCommand, getdb).SetBlock(true).
+	// 磕cp 名字1 名字2
+	engine.OnPrefix("磕cp", getdb).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
-			params := strings.Fields(cpArgs(ctx, "磕cp"))
+			args, _ := ctx.State["args"].(string)
+			params := strings.Fields(args)
 			if len(params) < 2 {
 				ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text("请用空格分开两个人名，例如：磕cp 雪乃 大老师"))
 				return
 			}
 			ctx.SendChain(message.Text(fillStory(getRandomCpStory(), params[0], params[1])))
 		})
-}
-
-// cpArgs 返回指令关键字后的纯文本参数（忽略 @ 段；调用方保证关键字已匹配）。
-func cpArgs(ctx *zero.Ctx, keyword string) string {
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	return strings.TrimSpace(strings.TrimPrefix(plain, keyword))
-}
-
-// isGroupCpCommand 接受「组cp」完整指令、后跟空白/参数，或紧跟 at 段。
-// textutil.Plain 会忽略 at 段，所以「组cp@甲@乙」的纯文本就是「组cp」，能正常匹配；
-// 而“组cp是什么意思”这种紧接汉字的普通聊天不匹配。
-func isGroupCpCommand(ctx *zero.Ctx) bool {
-	if ctx == nil || ctx.Event == nil {
-		return false
-	}
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	if !strings.HasPrefix(plain, "组cp") {
-		return false
-	}
-	rest := strings.TrimPrefix(plain, "组cp")
-	if rest == "" {
-		return true
-	}
-	r, _ := utf8.DecodeRuneInString(rest)
-	return unicode.IsSpace(r)
-}
-
-// isKeCpCommand 只接受「磕cp」或「磕cp + 空白 + 参数」；
-// 防止“磕cp是什么意思”这种普通句子被 OnPrefix 当成指令。
-func isKeCpCommand(ctx *zero.Ctx) bool {
-	if ctx == nil || ctx.Event == nil {
-		return false
-	}
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	if !strings.HasPrefix(plain, "磕cp") {
-		return false
-	}
-	rest := strings.TrimPrefix(plain, "磕cp")
-	if rest == "" {
-		return true
-	}
-	r, _ := utf8.DecodeRuneInString(rest)
-	return unicode.IsSpace(r)
 }
 
 // nameOf 取昵称；机器人没见过这个人时回落成"某人"，

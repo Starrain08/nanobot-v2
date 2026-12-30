@@ -12,7 +12,6 @@ import (
 
 	"github.com/FloatTech/AnimeAPI/wallet"
 	nb "github.com/FloatTech/NanoBot/v2/internal"
-	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 	"github.com/FloatTech/floatbox/binary"
 	"github.com/FloatTech/floatbox/file"
@@ -48,44 +47,6 @@ func targetOf(ctx *zero.Ctx) int64 {
 		return id
 	}
 	return 0
-}
-
-// walletTextAfter 返回纯文本中指令关键字之后的部分（忽略 @ 段）。
-func walletTextAfter(ctx *zero.Ctx, keyword string) (string, bool) {
-	if ctx == nil || ctx.Event == nil {
-		return "", false
-	}
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	if !strings.HasPrefix(plain, keyword) {
-		return "", false
-	}
-	return strings.TrimSpace(strings.TrimPrefix(plain, keyword)), true
-}
-
-// isWalletBalanceCommand 只接受完整指令“查看钱包余额”或“查看我的钱包”（可带 @xxx）。
-func isWalletBalanceCommand(ctx *zero.Ctx) bool {
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	return plain == "查看钱包余额" || plain == "查看我的钱包"
-}
-
-// isWalletAmountCommand 要求关键字后紧跟金额数字（允许 + 或 -），避开
-// “钱包转账什么时候到账”“管理钱包余额怎么算”等普通聊天；也允许通过 @ 指定目标。
-func isWalletAmountCommand(keyword string) zero.Rule {
-	return func(ctx *zero.Ctx) bool {
-		rest, ok := walletTextAfter(ctx, keyword)
-		if !ok {
-			return false
-		}
-		rest = strings.TrimSpace(rest)
-		if rest != "" {
-			r := rest[0]
-			if r == '+' || r == '-' || (r >= '0' && r <= '9') {
-				return true
-			}
-		}
-		// 只 @ 了某人但暂未写金额：仍算指令调用，由 handler 给出金额异常提示。
-		return rest == "" && targetOf(ctx) != 0
-	}
 }
 
 func replyTo(ctx *zero.Ctx, a ...interface{}) {
@@ -223,9 +184,9 @@ func init() {
 			ctx.SendChain(message.Text("记住啦~"))
 		})
 
-	en.On("message", zero.SuperUserPermission, isWalletAmountCommand("管理钱包余额")).SetBlock(true).Limit(ctxext.LimitByGroup).
+	en.OnPrefix(`管理钱包余额`, zero.SuperUserPermission).SetBlock(true).Limit(ctxext.LimitByGroup).
 		Handle(func(ctx *zero.Ctx) {
-			param, _ := walletTextAfter(ctx, "管理钱包余额")
+			param := strings.TrimSpace(ctx.State["args"].(string))
 
 			// 捕获修改的金额
 			re := regexp.MustCompile(`^[+-]?\d+$`)
@@ -259,14 +220,14 @@ func init() {
 			replyTo(ctx, "钱包余额修改成功，已修改用户: ", uidStr, " 的钱包，修改金额为：", amount)
 		})
 
-	// 保留用户习惯,兼容旧语法“查看我的钱包”；只匹配完整指令（可带 @xxx，Plain 忽略 at 段），
-	// 不再让“查看我的钱包余额”等普通聊天误触发。
-	en.On("message", isWalletBalanceCommand).SetBlock(true).Limit(ctxext.LimitByGroup).
+	// 保留用户习惯,兼容旧语法“查看我的钱包”
+	en.OnPrefixGroup([]string{`查看钱包余额`, `查看我的钱包`}).SetBlock(true).Limit(ctxext.LimitByGroup).
 		Handle(func(ctx *zero.Ctx) {
+			param := ctx.State["args"].(string)
 			var uidStr string
 			if target := targetOf(ctx); target != 0 {
 				uidStr = strconv.FormatInt(target, 10)
-			} else {
+			} else if param == "" {
 				uidStr = strconv.FormatInt(ctx.Event.UserID, 10)
 			}
 			uidInt, err := strconv.ParseInt(uidStr, 10, 64)
@@ -278,9 +239,9 @@ func init() {
 			replyTo(ctx, "QQ号：", uidStr, "（", ctx.CardOrNickName(uidInt), "）的钱包有 ", money, wallet.GetWalletName())
 		})
 
-	en.On("message", zero.OnlyGroup, isWalletAmountCommand("钱包转账")).SetBlock(true).Limit(ctxext.LimitByGroup).
+	en.OnPrefix(`钱包转账`, zero.OnlyGroup).SetBlock(true).Limit(ctxext.LimitByGroup).
 		Handle(func(ctx *zero.Ctx) {
-			param, _ := walletTextAfter(ctx, "钱包转账")
+			param := strings.TrimSpace(ctx.State["args"].(string))
 
 			// 捕获修改的金额,amount扣款金额恒正（要注意符号）
 			re := regexp.MustCompile(`^[+]?\d+$`)

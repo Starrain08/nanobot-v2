@@ -25,8 +25,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/disintegration/imaging"
 
@@ -172,7 +170,7 @@ func init() {
 		})
 
 	// 解塔罗牌
-	engine.On("message", getTarot, tarotExplainRule).SetBlock(true).Limit(ctxext.LimitByGroup).
+	engine.On("message", tarotExplainRule, getTarot).SetBlock(true).Limit(ctxext.LimitByGroup).
 		Handle(func(ctx *zero.Ctx) {
 			triggerTarotPrefetch()
 			name := strings.TrimSpace(strings.TrimPrefix(textutil.Plain(ctx), "解塔罗牌"))
@@ -186,7 +184,7 @@ func init() {
 		})
 
 	// 牌阵
-	engine.On("message", getTarot, tarotFormationRule).
+	engine.On("message", tarotFormationRule, getTarot).
 		SetBlock(true).Limit(ctxext.LimitByGroup).
 		Handle(func(ctx *zero.Ctx) {
 			triggerTarotPrefetch()
@@ -377,46 +375,12 @@ func parseDraw(text string) ([]string, bool) {
 func tarotDrawRule(ctx *zero.Ctx) bool { _, ok := parseDraw(textutil.Plain(ctx)); return ok }
 
 func tarotExplainRule(ctx *zero.Ctx) bool {
-	plain := textutil.Plain(ctx)
-	if !strings.HasPrefix(plain, "解塔罗牌") {
-		return false
-	}
-	rest := strings.TrimPrefix(plain, "解塔罗牌")
-	if rest == "" {
-		return true
-	}
-	// 上游允许“解塔罗牌愚者”无空格连写：已知牌名放行。
-	name := strings.TrimSpace(rest)
-	name = strings.TrimSpace(strings.TrimPrefix(name, "："))
-	name = strings.TrimSpace(strings.TrimPrefix(name, ":"))
-	if _, known := infoMap[name]; known {
-		return true
-	}
-	// 未知牌名则必须有空白/冒号分隔才算指令（由 handler 回“没有找到”），
-	// 避免“解塔罗牌是什么意思”这类普通聊天误触发。
-	r, _ := utf8.DecodeRuneInString(rest)
-	return unicode.IsSpace(r) || r == '：' || r == ':'
+	return strings.HasPrefix(textutil.Plain(ctx), "解塔罗牌")
 }
 
 func tarotFormationRule(ctx *zero.Ctx) bool {
-	text := strings.TrimSpace(textutil.Plain(ctx))
-	_, name, ok := parseFormation(text)
-	if !ok {
-		return false
-	}
-	// 已知牌阵允许无空格连写（塔罗牌阵四要素）；未知名字只有在牌阵后显式
-	// 空格/冒号分隔时才算指令（由 handler 回“没有找到”），避免“塔罗牌阵是什么”误触发。
-	if _, known := formationMap[name]; known {
-		return true
-	}
-	if idx := strings.LastIndex(text, "牌阵"); idx >= 0 {
-		rest := text[idx+len("牌阵"):]
-		if rest != "" {
-			r, _ := utf8.DecodeRuneInString(rest)
-			return unicode.IsSpace(r) || r == '：' || r == ':'
-		}
-	}
-	return false
+	_, _, ok := parseFormation(textutil.Plain(ctx))
+	return ok
 }
 
 // formationPattern 匹配"…牌阵 <名字>"。

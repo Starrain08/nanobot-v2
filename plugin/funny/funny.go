@@ -6,14 +6,11 @@ package funny
 import (
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
-	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	nbdata "github.com/FloatTech/NanoBot/v2/internal/zbpdata"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 	fcext "github.com/FloatTech/floatbox/ctxext"
@@ -28,28 +25,6 @@ type joke struct {
 	Text string `db:"text"`
 }
 
-// isFunnyCommand 只接受「讲个笑话/夸夸」本身，或关键字后跟空白再接目标/人名；
-// 防止“讲个笑话吗”“夸夸群是什么”这类普通聊天误触发。
-func isFunnyCommand(ctx *zero.Ctx) bool {
-	if ctx == nil || ctx.Event == nil {
-		return false
-	}
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	for _, word := range []string{"讲个笑话", "夸夸"} {
-		if plain == word {
-			return true
-		}
-		if strings.HasPrefix(plain, word) {
-			rest := strings.TrimPrefix(plain, word)
-			r, _ := utf8.DecodeRuneInString(rest)
-			if unicode.IsSpace(r) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 var db sql.Sqlite
 
 func init() {
@@ -60,7 +35,7 @@ func init() {
 		PublicDataFolder: "Funny",
 	})
 
-	en.On("message", func(ctx *zero.Ctx) bool { return isFunnyCommand(ctx) }, fcext.DoOnceOnSuccess(func(ctx *zero.Ctx) bool {
+	en.OnPrefixGroup([]string{"讲个笑话", "夸夸"}, fcext.DoOnceOnSuccess(func(ctx *zero.Ctx) bool {
 		db = sql.New(en.DataFolder() + "jokes.db")
 		if _, err := nbdata.Get("data", nbdata.RepoData, "Funny/jokes.db", "Funny/jokes.db"); err != nil {
 			ctx.SendChain(message.Text("ERROR: ", err))

@@ -6,12 +6,9 @@ package dish
 import (
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	nbdata "github.com/FloatTech/NanoBot/v2/internal/zbpdata"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 	sql "github.com/FloatTech/sqlite"
@@ -34,27 +31,6 @@ var (
 	db          sql.Sqlite
 	initialized = false
 )
-
-// dishNoSpaceSeparator 判断指令关键字后是否直接紧跟菜名（没有空白分隔）。
-// 用于区分“怎么做红烧肉”这类无空格命令与“怎么做人”这类普通聊天。
-func dishNoSpaceSeparator(ctx *zero.Ctx) bool {
-	if ctx == nil || ctx.Event == nil {
-		return false
-	}
-	plain := strings.TrimSpace(textutil.Plain(ctx))
-	for _, kw := range []string{"怎么做", "烹饪"} {
-		if !strings.HasPrefix(plain, kw) {
-			continue
-		}
-		rest := strings.TrimPrefix(plain, kw)
-		if rest == "" {
-			return false
-		}
-		r, _ := utf8.DecodeRuneInString(rest)
-		return !unicode.IsSpace(r)
-	}
-	return false
-}
 
 func init() {
 	en := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
@@ -79,13 +55,8 @@ func init() {
 	}
 
 	en.OnPrefixGroup([]string{"怎么做", "烹饪"}).SetBlock(true).Limit(ctxext.LimitByUser).Handle(func(ctx *zero.Ctx) {
-		// 兼容无空格菜名（怎么做红烧肉），但未知菜名且关键字后没有空白分隔的
-		// 普通句子（“怎么做人”“烹饪是一门艺术”）不能回“本店没有……”。
-		noSpace := dishNoSpaceSeparator(ctx)
 		if !initialized {
-			if !noSpace {
-				ctx.SendChain(message.Text("客官，本店暂未开业"))
-			}
+			ctx.SendChain(message.Text("客官，本店暂未开业"))
 			return
 		}
 		name := ctx.CardOrNickName(ctx.Event.UserID)
@@ -97,15 +68,7 @@ func init() {
 			return
 		}
 		var d dish
-		query, arg := "WHERE name LIKE ?", "%"+dishName+"%"
-		if noSpace {
-			// 无空格连写只接受精确菜名（怎么做红烧肉）；避免“怎么做人”模糊命中含“人”的菜。
-			query, arg = "WHERE name = ?", dishName
-		}
-		if err := db.Find("dish", &d, query, arg); err != nil {
-			if noSpace {
-				return // 普通聊天，静默忽略
-			}
+		if err := db.Find("dish", &d, "WHERE name LIKE ?", "%"+dishName+"%"); err != nil {
 			ctx.SendChain(message.Text("客官，本店没有" + dishName))
 			return
 		}

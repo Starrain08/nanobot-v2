@@ -9,9 +9,7 @@ package chat
 
 import (
 	"math/rand"
-	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +20,6 @@ import (
 	"github.com/wdvxdr1123/ZeroBot/extension/rate"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
-	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	"github.com/FloatTech/NanoBot/v2/plugin/guard"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 )
@@ -91,8 +88,6 @@ func botName() string {
 	}
 	return "bot"
 }
-
-var setTempRE = regexp.MustCompile(`^设置温度\s*(\d+)$`)
 
 func init() {
 	var ac aircon
@@ -204,15 +199,9 @@ func init() {
 			ac.set(ctx.Event.GroupID, 26, false)
 			ctx.SendChain(message.Text("💤哔~"))
 		})
-	engine.On("message", zero.OnlyGroup, func(ctx *zero.Ctx) bool {
-		return setTempRE.MatchString(strings.TrimSpace(textutil.Plain(ctx)))
-	}).SetBlock(true).
+	engine.OnRegex(`设置温度(\d+)`, zero.OnlyGroup).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
-			m := setTempRE.FindStringSubmatch(strings.TrimSpace(textutil.Plain(ctx)))
-			if len(m) < 2 {
-				return
-			}
-			temp, err := strconv.Atoi(m[1])
+			temp, err := strconv.Atoi(ctx.State["regex_matched"].([]string)[1])
 			if err != nil || temp < 0 || temp > 100 {
 				ctx.SendChain(message.Text("温度要在 0~100 之间"))
 				return
