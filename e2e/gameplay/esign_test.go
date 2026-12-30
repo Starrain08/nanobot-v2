@@ -223,7 +223,7 @@ func TestEsignClassicalPQImportVerifyFlow(t *testing.T) {
 	sigAtt := []esignAttachment{{ContentType: "file", Filename: "external.sig", URL: srv.URL + "/external.sig", Size: len(extSigJSON)}}
 
 	// 1) 算法列表与默认设置
-	got := esignSayWait(t, h, group, user, "签名算法", nil, "支持的签名算法")
+	got := esignSayWait(t, h, group, user, "签名算法", nil, "## 签名算法")
 	for _, want := range []string{"ed25519", "ecdsa-p256", "rsa-pss-3072", "ml-dsa-65", "slh-dsa-sha2-128s"} {
 		if !strings.Contains(strings.ToLower(got), want) {
 			t.Fatalf("算法列表缺少 %s: %q", want, got)
@@ -693,11 +693,11 @@ func TestEsignExternalCompatibleSetting(t *testing.T) {
 	got := esignSayWaitRole(t, h, group, admin, "member", "签名设置 外部兼容 兼容", nil, "只有群管理员")
 	// 管理员切到兼容
 	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 外部兼容 兼容", nil, "签名设置已更新")
-	if !strings.Contains(got, "兼容") || !strings.Contains(got, "外部验证器") {
+	if !strings.Contains(got, "兼容") || !strings.Contains(got, "外部兼容") {
 		t.Fatalf("compat setting reply unexpected: %q", got)
 	}
 	got = esignSayWait(t, h, group, admin, "签名设置", nil, "当前签名设置")
-	if !strings.Contains(got, "外部兼容：兼容") {
+	if !strings.Contains(got, "外部兼容") || !strings.Contains(got, "兼容（兼容/compatible）") {
 		t.Fatalf("settings view missing compat: %q", got)
 	}
 	// 生成密钥：公钥附件应为 SPKI PEM
@@ -734,7 +734,7 @@ func TestEsignExternalCompatibleSetting(t *testing.T) {
 	}
 	// 切回独立模式：公钥导出回到插件 JSON 格式
 	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 外部兼容 独立", nil, "签名设置已更新")
-	if !strings.Contains(got, "独立") || !strings.Contains(got, "仅本插件验签") {
+	if !strings.Contains(got, "独立") || !strings.Contains(got, "外部兼容") {
 		t.Fatalf("independent setting reply unexpected: %q", got)
 	}
 	got = esignSayWaitRole(t, h, group, admin, "admin", "签名公钥 "+keyID, nil, "公钥导出")
@@ -749,8 +749,8 @@ func TestEsignExternalCompatibleSetting(t *testing.T) {
 	}
 }
 
-// 签名帮助应返回原生 Markdown（msg_type=2）：标题/引用列表 + 可点击的
-// <qqbot-cmd-input> 文本交互标签，并附带快捷指令按钮键盘。
+// 签名帮助应返回精简的原生 Markdown（msg_type=2）：常用指令 + 说明，
+// 设置指令移到回调按钮；按钮必须是 action.type=1 的回调按钮。
 func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 	h := newHarness(t)
 	suffix := fmt.Sprint(time.Now().UnixNano())
@@ -770,7 +770,21 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 		Markdown struct {
 			Content string `json:"content"`
 		} `json:"markdown"`
-		Keyboard json.RawMessage `json:"keyboard"`
+		Keyboard struct {
+			Content struct {
+				Rows []struct {
+					Buttons []struct {
+						RenderData struct {
+							Label string `json:"label"`
+						} `json:"render_data"`
+						Action struct {
+							Type int    `json:"type"`
+							Data string `json:"data"`
+						} `json:"action"`
+					} `json:"buttons"`
+				} `json:"rows"`
+			} `json:"content"`
+		} `json:"keyboard"`
 	}
 	if err := json.Unmarshal(rBody, &out); err != nil {
 		t.Fatal(err)
@@ -782,16 +796,19 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 		t.Fatalf("markdown 消息的 content 必须为空: %q", out.Content)
 	}
 	md := out.Markdown.Content
-	for _, want := range []string{"# 文件签名帮助", "## 常用指令", "## 设置指令", "## 说明", "> 1. <qqbot-cmd-input ", `reference="false"`} {
+	for _, want := range []string{"# 文件签名帮助", "## 常用指令", "## 说明", "> 1. <qqbot-cmd-input ", `reference="false"`, "签名设置"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("签名帮助 markdown 缺少 %q:\n%s", want, md)
 		}
 	}
-	// text/show 按官方要求 urlencode；解码后应是可点击的中文指令。
+	// 设置指令列表不再塞在帮助正文里，避免回复过长。
+	if strings.Contains(md, "## 设置指令") || strings.Contains(md, "签名设置 哈希算法 SHA-256") || strings.Contains(md, "签名设置 外部兼容 ") {
+		t.Fatalf("帮助正文不应再包含设置指令块: %q", md)
+	}
 	tagRE := regexp.MustCompile(`<qqbot-cmd-input text="([^"]+)" show="([^"]+)" reference="false" />`)
 	tags := tagRE.FindAllStringSubmatch(md, -1)
-	if len(tags) < 20 {
-		t.Fatalf("文本交互指令标签数量不足: %d\n%s", len(tags), md)
+	if len(tags) < 9 || len(tags) > 16 {
+		t.Fatalf("签名帮助应精简为常用指令标签（9~16 个），实际 %d\n%s", len(tags), md)
 	}
 	showSeen := false
 	for _, m := range tags {
@@ -803,6 +820,9 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 		if len([]rune(text)) > 100 || len([]rune(show)) > 100 {
 			t.Fatalf("指令标签超出平台 100 字符限制: text=%q show=%q", text, show)
 		}
+		if strings.Contains(show, "签名设置 哈希算法") {
+			t.Fatalf("帮助正文不应含设置指令标签: %q", show)
+		}
 		if strings.Contains(show, "文件签名") {
 			showSeen = true
 		}
@@ -810,19 +830,112 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 	if !showSeen {
 		t.Fatalf("未找到文件签名指令标签: %q", md)
 	}
-	if len(out.Keyboard) == 0 || string(out.Keyboard) == "null" {
+	if len(out.Keyboard.Content.Rows) == 0 {
 		t.Fatal("群聊签名帮助应附带快捷按钮键盘")
 	}
-	kb := string(out.Keyboard)
-	for _, label := range []string{"文件签名", "文件验签", "签名算法", "签名设置", "签名帮助"} {
-		if !strings.Contains(kb, label) {
-			t.Fatalf("键盘缺少按钮 %q: %s", label, kb)
+	labels := map[string]bool{}
+	for _, row := range out.Keyboard.Content.Rows {
+		for _, btn := range row.Buttons {
+			labels[btn.RenderData.Label] = true
+			if btn.Action.Type != 1 {
+				t.Fatalf("按钮 %q 应为回调按钮 action.type=1，实际 %d", btn.RenderData.Label, btn.Action.Type)
+			}
+			if !strings.HasPrefix(btn.Action.Data, "esign:") {
+				t.Fatalf("按钮 %q 回调数据应以 esign: 开头: %q", btn.RenderData.Label, btn.Action.Data)
+			}
 		}
+	}
+	for _, label := range []string{"签名设置", "签名算法", "签名帮助"} {
+		if !labels[label] {
+			t.Fatalf("键盘缺少回调按钮 %q（已有 %v）", label, labels)
+		}
+	}
+	if len(labels) != 3 {
+		t.Fatalf("帮助按钮应只保留 3 个只读信息按钮，实际 %v", labels)
 	}
 	// 其他指令仍正常响应。
 	esignFeed(t, h, group, user, "签名算法", nil)
-	got := esignCollectUntil(t, h, "支持的签名算法", 10*time.Second)
-	if !strings.Contains(got, "ed25519") {
+	got := esignCollectUntil(t, h, "## 签名算法", 10*time.Second)
+	if !strings.Contains(got, "ed25519") || !strings.Contains(got, "```") {
 		t.Fatalf("签名算法 reply unexpected: %q", got)
+	}
+}
+
+func esignClickButton(t *testing.T, h *harness, group, user, data, want string) string {
+	t.Helper()
+	h.n++
+	raw, err := json.Marshal(map[string]interface{}{
+		"id": fmt.Sprintf("EVT_ESCB%d", h.n), "op": 0, "s": h.n, "t": "INTERACTION_CREATE",
+		"d": map[string]interface{}{
+			"id": fmt.Sprintf("INT_ESCB%d", h.n), "type": 11, "scene": "group", "chat_type": 1,
+			"group_openid": group, "group_member_openid": user,
+			"timestamp": "2026-12-30T21:00:00+08:00",
+			"data": map[string]interface{}{
+				"type": 11,
+				"resolved": map[string]interface{}{
+					"button_data": data, "button_id": data,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.bot.Feed(raw); err != nil {
+		t.Fatalf("feed interaction %s: %v", data, err)
+	}
+	// 回调必须被回应 code=0，否则客户端会一直转圈。
+	select {
+	case rec := <-h.fp.Acked:
+		var ack struct {
+			Code int `json:"code"`
+		}
+		_ = json.Unmarshal(rec.Body, &ack)
+		if ack.Code != 0 {
+			t.Fatalf("interaction ack code=%d want 0 body=%s", ack.Code, string(rec.Body))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("按钮回调 %s 未收到 interaction ACK", data)
+	}
+	return esignCollectUntil(t, h, want, 10*time.Second)
+}
+
+// 帮助/算法/设置：按钮回调直接返回精简 Markdown，算法与设置使用代码块。
+func TestEsignHelpCallbackButtonsAndCodeBlocks(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_CB_" + suffix
+	user := "U_ESIGN_CB_" + suffix
+
+	got := esignClickButton(t, h, group, user, "esign:settings", "## 签名设置")
+	for _, want := range []string{"## 签名设置", "```text", "当前签名设置", "哈希算法", "SHA-256", "legacy", "Prehash", "密钥信任", "重放保护", "外部兼容", "签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "签名设置 prehash 兼容|标准", "签名设置 密钥信任 严格|首次信任|宽松", "签名设置 重放保护 开启|关闭", "签名设置 外部兼容 独立|兼容", "信任指纹", "信任列表", "```"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("设置按钮回复缺少 %q: %q", want, got)
+		}
+	}
+	got = esignClickButton(t, h, group, user, "esign:algorithms", "## 签名算法")
+	for _, want := range []string{"## 签名算法", "```text", "【经典非对称】", "【后量子】", "ed25519", "Ed25519 曲线签名", "ecdsa-p256", "ECDSA NIST P-256", "rsa-pss-3072", "RSA-PSS 3072", "ml-dsa-44", "ML-DSA 格密码", "ml-dsa-65", "ML-DSA 格密码", "ml-dsa-87", "slh-dsa-sha2-128s", "SLH-DSA 哈希签名", "slh-dsa-sha2-128f", "```"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("算法按钮回复缺少 %q: %q", want, got)
+		}
+	}
+	// 每个算法一行代码块内容
+	for _, id := range []string{"ed25519", "ecdsa-p256", "ecdsa-p384", "rsa-pss-2048", "rsa-pss-3072", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "slh-dsa-sha2-128s", "slh-dsa-sha2-128f"} {
+		if !strings.Contains(got, id) {
+			t.Fatalf("算法代码块缺少 %s: %q", id, got)
+		}
+	}
+	got = esignClickButton(t, h, group, user, "esign:help", "# 文件签名帮助")
+	if !strings.Contains(got, "## 常用指令") || !strings.Contains(got, "<qqbot-cmd-input ") {
+		t.Fatalf("帮助按钮回复不是帮助 markdown: %q", got)
+	}
+	// 直接发送「签名设置」与「签名算法」也返回代码块 Markdown（保持命令与按钮一致）。
+	got = esignSayWait(t, h, group, user, "签名设置", nil, "## 签名设置")
+	if !strings.Contains(got, "```text") || !strings.Contains(got, "当前签名设置") {
+		t.Fatalf("签名设置直接回复 code block unexpected: %q", got)
+	}
+	got = esignSayWait(t, h, group, user, "签名算法", nil, "## 签名算法")
+	if !strings.Contains(got, "```text") || !strings.Contains(got, "Ed25519 曲线签名") {
+		t.Fatalf("签名算法直接回复 code block unexpected: %q", got)
 	}
 }

@@ -86,8 +86,9 @@ var (
 		PrivateDataFolder: "esign",
 	})
 
-	storeOnce sync.Once
-	sigStore  *core.Store
+	storeOnce        sync.Once
+	sigStore         *core.Store
+	interactionEngin = zero.New()
 
 	maxFileBytes      int64
 	wholeFileMaxBytes int64
@@ -136,6 +137,8 @@ func init() {
 		},
 	}
 	engine.On("message", isEsignCommand).SetBlock(true).Handle(dispatch)
+	// 独立裸引擎处理帮助/设置/算法页面的回调按钮；不依赖 control 的消息规则。
+	interactionEngin.OnNotice().SetBlock(false).Handle(handleInteraction)
 }
 
 func getStore() *core.Store {
@@ -307,7 +310,7 @@ func dispatch(ctx *zero.Ctx) {
 	case "签名帮助":
 		sendHelp(ctx)
 	case "签名算法":
-		reply(ctx, algorithmText())
+		sendAlgorithms(ctx, "")
 	case "签名设置":
 		handleSettings(ctx, cmd.rest)
 	case "签名密钥生成":
@@ -342,83 +345,208 @@ func cmdInputTag(text, show string) string {
 	return `<qqbot-cmd-input text="` + url.QueryEscape(text) + `" show="` + url.QueryEscape(show) + `" reference="false" />`
 }
 
-func sendHelp(ctx *zero.Ctx) {
-	md := nb.MarkdownSegment(helpMarkdown())
-	if ctx.Event.GroupID != 0 {
-		kb := nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
-			nb.ButtonRow("文件签名", "文件验签"),
-			nb.ButtonRow("签名算法", "签名设置", "签名帮助"),
-		}}}
-		ctx.SendChain(md, nb.KeyboardSegment(kb))
-		return
-	}
-	ctx.SendChain(md)
+func navKeyboard() nb.Keyboard {
+	return nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
+		{Buttons: []nb.Button{nb.CallbackButton("签名设置", "esign:settings"), nb.CallbackButton("签名算法", "esign:algorithms")}},
+		{Buttons: []nb.Button{nb.CallbackButton("签名帮助", "esign:help")}},
+	}}}
 }
 
-// helpMarkdown 用原生 Markdown + 文本交互指令标签返回帮助。
+// sendMarkdownNav 发送带快捷回调按钮的 Markdown（普通消息回复）。
+func sendMarkdownNav(ctx *zero.Ctx, md string) {
+	if ctx.Event.GroupID != 0 {
+		kb := navKeyboard()
+		ctx.SendChain(nb.MarkdownSegment(md), nb.KeyboardSegment(kb))
+		return
+	}
+	ctx.SendChain(nb.MarkdownSegment(md))
+}
+
+// sendMarkdownEvent 用 INTERACTION_CREATE 的 outer event_id 被动回复 Markdown。
+func sendMarkdownEvent(ctx *zero.Ctx, outerID, md string) {
+	segs := make([]message.Segment, 0, 3)
+	if ctx.Event.GroupID != 0 && outerID != "" {
+		segs = append(segs, nb.EventReplySegment(outerID))
+	}
+	segs = append(segs, nb.MarkdownSegment(md))
+	if ctx.Event.GroupID != 0 {
+		kb := navKeyboard()
+		segs = append(segs, nb.KeyboardSegment(kb))
+		ctx.SendGroupMessage(ctx.Event.GroupID, segs)
+		return
+	}
+	ctx.SendChain(segs...)
+}
+
+func sendHelp(ctx *zero.Ctx) {
+	sendMarkdownNav(ctx, helpMarkdown())
+}
+
+// helpMarkdown 用原生 Markdown + 文本交互指令标签返回精简帮助；设置指令改为底部按钮触发。
 func helpMarkdown() string {
 	var b strings.Builder
 	b.WriteString("# 文件签名帮助\n\n")
-	b.WriteString("按类别列出全部指令；点击蓝色指令可填入输入框，补充参数后发送。\n\n")
+	b.WriteString("点击蓝色指令可填入输入框；点击底部按钮可查看设置/算法。\n\n")
 	b.WriteString("## 常用指令\n\n")
 	common := []struct {
 		text, show, desc string
 	}{
-		{"文件签名 ", "文件签名 [密钥编号] [序号] [整文件]", "附带/引用文件或图片，后台签名（默认流式哈希）"},
+		{"文件签名 ", "文件签名 [密钥编号] [序号] [整文件]", "附带/引用文件或图片，后台签名"},
 		{"整文件签名 ", "整文件签名 [密钥编号] [序号]", "整文件 raw 签名 + 元数据签名"},
 		{"文件验签 ", "文件验签 <签名编号> [序号]", "附带/引用文件或图片，验签"},
-		{"签名导入 ", "签名导入 [序号]", "导入独立模式的 .sig 签名文件"},
-		{"签名算法", "签名算法", "查看全部算法 ID"},
-		{"签名密钥生成 ", "签名密钥生成 <算法> [标签]", "生成签名密钥（私钥只保存在机器人）"},
-		{"签名密钥列表", "签名密钥列表", "查看自己的密钥与公钥指纹"},
-		{"签名公钥 ", "签名公钥 <密钥编号>", "导出公钥文件（独立=JSON，兼容=SPKI PEM）"},
-		{"签名密钥删除 ", "签名密钥删除 <密钥编号>", "删除自己的密钥（历史签名仍可验签）"},
-		{"签名详情 ", "签名详情 <签名编号>", "查看签名的算法、元数据与时间"},
-		{"签名设置", "签名设置 [查看]", "查看/修改安全选项与个人信任列表"},
+		{"签名导入 ", "签名导入 [序号]", "导入独立模式的 .sig 文件"},
+		{"签名密钥生成 ", "签名密钥生成 <算法> [标签]", "生成密钥（私钥只保存在服务端）"},
+		{"签名密钥列表", "签名密钥列表", "查看密钥与公钥指纹"},
+		{"签名公钥 ", "签名公钥 <密钥编号>", "导出公钥（独立=JSON，兼容=SPKI PEM）"},
+		{"签名算法", "签名算法", "查看算法 ID 与简短说明"},
+		{"签名详情 ", "签名详情 <签名编号>", "查看签名元数据与时间"},
+		{"签名设置", "签名设置", "查看/修改设置（或点底部「签名设置」）"},
 	}
 	for i, c := range common {
 		fmt.Fprintf(&b, "> %d. %s · %s\n", i+1, cmdInputTag(c.text, c.show), c.desc)
 	}
-	b.WriteString("\n## 设置指令\n\n")
-	settings := []struct {
-		text, show, desc string
-	}{
-		{"签名设置 哈希算法 ", "签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "新签名的摘要算法"},
-		{"签名设置 prehash ", "签名设置 prehash 兼容|标准", "标准=HashML-DSA / HashSLH-DSA / Ed25519ph"},
-		{"签名设置 密钥信任 ", "签名设置 密钥信任 严格|首次信任|宽松", "验签时的公钥信任策略"},
-		{"签名设置 重放保护 ", "签名设置 重放保护 开启|关闭", "同一签名只能成功使用一次"},
-		{"签名设置 有效期 ", "签名设置 有效期 24h", "v2 签名有效期"},
-		{"签名设置 外部兼容 ", "签名设置 外部兼容 独立|兼容", "兼容=输出标准原始 .sig 与 SPKI PEM 公钥"},
-		{"签名设置 信任指纹 ", "签名设置 信任指纹 <指纹> [密钥编号]", "个人信任一个外部公钥指纹"},
-		{"签名设置 信任密钥 ", "签名设置 信任密钥 <本地密钥编号>", "个人信任一个本地密钥"},
-		{"签名设置 取消信任 ", "签名设置 取消信任 <指纹|密钥编号>", "从个人信任列表移除"},
-		{"签名设置 信任列表", "签名设置 信任列表", "查看个人信任的公钥"},
-	}
-	for i, c := range settings {
-		fmt.Fprintf(&b, "> %d. %s · %s\n", i+1, cmdInputTag(c.text, c.show), c.desc)
-	}
 	b.WriteString("\n## 说明\n\n")
-	b.WriteString("- 文件/图片与指令放在同一条消息，或引用刚发送的附件消息发送指令。\n")
-	b.WriteString("- 多个附件会列出清单，请按提示在指令末尾加序号。\n")
-	b.WriteString("- 修改群设置需要群管理员或超管；个人信任列表任何用户可操作。\n")
-	b.WriteString("- 独立模式仅本插件可验签；兼容模式可用「原文件 + 原始 .sig + SPKI PEM .pub」在外部工具验签。\n")
+	b.WriteString("- 附件与指令放在同一条消息，或引用刚发送的附件消息；多附件按提示加序号。\n")
+	b.WriteString("- 修改群设置需管理员/超管；个人信任列表任何用户可操作。\n")
+	b.WriteString("- 独立模式仅本插件可验签；兼容模式输出标准原始 .sig 与 SPKI PEM 公钥。\n")
 	b.WriteString("- 语音/视频暂不参与签名。\n")
 	return b.String()
 }
 
-func algorithmText() string {
-	var b strings.Builder
-	b.WriteString("支持的签名算法（指令中填写算法 ID）：\n")
-	lastFamily := ""
-	for _, a := range core.ListAlgorithms() {
-		if a.Family != lastFamily {
-			b.WriteString("\n【" + a.Family + "】\n")
-			lastFamily = a.Family
-		}
-		fmt.Fprintf(&b, "- %s — %s\n", a.ID, a.Display)
+func shortAlgorithmNote(id string) string {
+	switch id {
+	case "ed25519":
+		return "Ed25519 曲线签名（RFC 8032）"
+	case "ecdsa-p256":
+		return "ECDSA NIST P-256 + SHA-256"
+	case "ecdsa-p384":
+		return "ECDSA NIST P-384 + SHA-384"
+	case "rsa-pss-2048":
+		return "RSA-PSS 2048 位 + SHA-256"
+	case "rsa-pss-3072":
+		return "RSA-PSS 3072 位 + SHA-256"
+	case "ml-dsa-44":
+		return "ML-DSA 格密码，安全级别 2（FIPS 204）"
+	case "ml-dsa-65":
+		return "ML-DSA 格密码，安全级别 3（FIPS 204）"
+	case "ml-dsa-87":
+		return "ML-DSA 格密码，安全级别 5（FIPS 204）"
+	case "slh-dsa-sha2-128s":
+		return "SLH-DSA 哈希签名，签名小较慢（FIPS 205）"
+	case "slh-dsa-sha2-128f":
+		return "SLH-DSA 哈希签名，快速较大（FIPS 205）"
+	default:
+		return ""
 	}
-	b.WriteString("\n发「签名帮助」查看指令与设置用法。")
+}
+
+func algorithmMarkdown() string {
+	var b strings.Builder
+	b.WriteString("## 签名算法\n\n")
+	b.WriteString("```text\n")
+	family := ""
+	for _, a := range core.ListAlgorithms() {
+		if a.Family != family {
+			if family != "" {
+				b.WriteString("\n")
+			}
+			family = a.Family
+			b.WriteString("【" + family + "】\n")
+		}
+		fmt.Fprintf(&b, "%-18s %s\n", a.ID, shortAlgorithmNote(a.ID))
+	}
+	b.WriteString("```\n\n")
+	b.WriteString("用「签名密钥生成 <算法> [标签]」创建对应密钥。")
 	return b.String()
+}
+
+func sendAlgorithms(ctx *zero.Ctx, outerEventID string) {
+	if outerEventID != "" {
+		sendMarkdownEvent(ctx, outerEventID, algorithmMarkdown())
+		return
+	}
+	sendMarkdownNav(ctx, algorithmMarkdown())
+}
+
+func settingsCurrentBlock(scope int64, cfg core.ScopeSettings) string {
+	ext := "独立（独立/independent）"
+	if cfg.ExternalCompat == core.ExternalCompatible {
+		ext = "兼容（兼容/compatible）"
+	}
+	return fmt.Sprintf("当前签名设置\n作用域     : %d\n哈希算法   : %s（%s）\nPrehash    : %s（%s）\n密钥信任   : %s（%s）\n重放保护   : %s（%s）\n有效期     : %d 秒（%s）\n外部兼容   : %s",
+		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, prehashDisplay(cfg.Prehash), cfg.Prehash, trustDisplay(cfg.KeyTrust), cfg.KeyTrust, replayDisplay(cfg.Replay), cfg.Replay, cfg.TTLSeconds, (time.Duration(cfg.TTLSeconds) * time.Second).String(), ext)
+}
+
+func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) string {
+	var b strings.Builder
+	b.WriteString("## 签名设置\n\n```text\n")
+	b.WriteString(settingsCurrentBlock(scope, cfg))
+	b.WriteString("\n```\n\n设置指令（代码块可直接复制）：\n\n```text\n")
+	b.WriteString("# 摘要 / prehash / 信任 / 重放 / 有效期 / 外部兼容\n")
+	b.WriteString("签名设置 哈希算法 SHA-256|SHA-384|SHA-512    新签名的摘要算法\n")
+	b.WriteString("签名设置 prehash 兼容|标准                    标准=HashML-DSA/HashSLH-DSA/Ed25519ph\n")
+	b.WriteString("签名设置 密钥信任 严格|首次信任|宽松          验签信任策略\n")
+	b.WriteString("签名设置 重放保护 开启|关闭                   同签名一次使用\n")
+	b.WriteString("签名设置 有效期 24h                           v2 签名有效期\n")
+	b.WriteString("签名设置 外部兼容 独立|兼容                   兼容=标准原始 .sig + SPKI PEM .pub\n\n")
+	b.WriteString("# 个人信任列表（任何用户可操作）\n")
+	b.WriteString("签名设置 信任指纹 <16位指纹> [密钥编号]\n")
+	b.WriteString("签名设置 信任密钥 <本地密钥编号>\n")
+	b.WriteString("签名设置 取消信任 <指纹|密钥编号>\n")
+	b.WriteString("签名设置 信任列表\n")
+	b.WriteString("```\n\n")
+	adminNote := "群聊修改安全选项需管理员/超管；私聊本人即可。"
+	if list, err := getStore().ListTrusted(uid); err == nil {
+		fmt.Fprintf(&b, "你的个人信任公钥：%d 个。%s\n\n%s", len(list), adminNote, "设置指令：`签名设置 哈希算法 ...` 或点击下方「签名算法」查看算法列表。")
+	} else {
+		fmt.Fprintf(&b, "%s\n", adminNote)
+	}
+	return b.String()
+}
+
+func settingsUpdatedMarkdown(scope int64, cfg core.ScopeSettings) string {
+	return "## 签名设置已更新\n\n```text\n" + settingsCurrentBlock(scope, cfg) + "\n```"
+}
+
+func sendSettingsOverview(ctx *zero.Ctx, scope int64, cfg core.ScopeSettings, outerEventID string) {
+	md := settingsOverviewMarkdown(scope, cfg, ctx.Event.UserID)
+	if outerEventID != "" {
+		sendMarkdownEvent(ctx, outerEventID, md)
+		return
+	}
+	sendMarkdownNav(ctx, md)
+}
+
+func handleInteraction(ctx *zero.Ctx) {
+	if ctx == nil || ctx.Event == nil || ctx.Event.NoticeType != "interaction" {
+		return
+	}
+	hit, ok := nb.InteractionOf(ctx)
+	if !ok {
+		if bot, bok := nb.BotOf(ctx.Event.SelfID); bok {
+			hit, ok = bot.LastInteraction(ctx.Event.GroupID)
+		}
+	}
+	if !ok || !strings.HasPrefix(hit.Data, "esign:") {
+		return
+	}
+	action := strings.TrimPrefix(hit.Data, "esign:")
+	switch action {
+	case "settings":
+		scope := scopeIDForCtx(ctx)
+		cfg, err := getStore().GetSettings(scope)
+		if err != nil {
+			sendMarkdownEvent(ctx, hit.EventID, "读取签名设置失败："+err.Error())
+			return
+		}
+		sendSettingsOverview(ctx, scope, cfg, hit.EventID)
+	case "algorithms":
+		sendAlgorithms(ctx, hit.EventID)
+	case "help":
+		sendMarkdownEvent(ctx, hit.EventID, helpMarkdown())
+	default:
+		sendMarkdownEvent(ctx, hit.EventID, "未知按钮操作，请重新发送「签名帮助」。")
+	}
 }
 
 // ---------- 设置、信任与重放 ----------
@@ -450,29 +578,7 @@ func handleSettings(ctx *zero.Ctx, rest string) {
 			replyError(ctx, "读取设置失败：%v", err)
 			return
 		}
-		var b strings.Builder
-		b.WriteString(settingsSummary(scope, cfg))
-		b.WriteString("\n可调整选项：\n" +
-			"- 签名设置 哈希算法 SHA-256|SHA-384|SHA-512\n" +
-			"- 签名设置 prehash 兼容|标准\n" +
-			"- 签名设置 密钥信任 严格|首次信任|宽松\n" +
-			"- 签名设置 重放保护 开启|关闭\n" +
-			"- 签名设置 有效期 24h\n" +
-			"- 签名设置 外部兼容 独立|兼容\n")
-		if ctx.Event.GroupID != 0 {
-			b.WriteString("（以上修改需要群管理员或超管；私聊中本人即可修改）\n")
-		}
-		if list, err := st.ListTrusted(uid); err == nil {
-			fmt.Fprintf(&b, "\n你的个人信任公钥：%d 个\n", len(list))
-			for i, t := range list {
-				if i >= 10 {
-					fmt.Fprintf(&b, "…其余 %d 个请发送「签名设置 信任列表」查看\n", len(list)-10)
-					break
-				}
-				fmt.Fprintf(&b, "- 指纹 %s 密钥 %s 算法 %s\n", t.Fingerprint, orNone(t.KeyID), orNone(t.Algorithm))
-			}
-		}
-		reply(ctx, strings.TrimRight(b.String(), "\n"))
+		sendSettingsOverview(ctx, scope, cfg, "")
 		return
 	}
 	sub := strings.ToLower(fields[0])
@@ -632,7 +738,7 @@ func handleSettings(ctx *zero.Ctx, rest string) {
 		replyError(ctx, "保存设置失败：%v", err)
 		return
 	}
-	reply(ctx, "签名设置已更新。\n"+settingsSummary(scope, cfg))
+	sendMarkdownNav(ctx, settingsUpdatedMarkdown(scope, cfg))
 }
 
 // ---------- 密钥管理 ----------
