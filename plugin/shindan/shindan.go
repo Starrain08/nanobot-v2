@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	ctrl "github.com/FloatTech/zbpctrl"
 	"github.com/FloatTech/zbputils/control"
@@ -19,6 +21,7 @@ import (
 	"github.com/wdvxdr1123/ZeroBot/message"
 
 	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 )
 
@@ -113,8 +116,8 @@ func init() {
 		})
 
 	for word, id := range pages {
-		id := id
-		en.OnPrefix(word).SetBlock(true).Limit(ctxext.LimitByUser).
+		id, word := id, word
+		en.On("message", shindanWordRule(word)).SetBlock(true).Limit(ctxext.LimitByUser).
 			Handle(func(ctx *zero.Ctx) {
 				targetUID, name := measureTarget(ctx)
 				if name == "" {
@@ -233,6 +236,35 @@ func boolText(b bool) string {
 // 绝不使用 ctx.NickName()：它内部按 Message[1] 取 at、再回落到
 // ctx.Event.Sender.NickName，Sender 为空指针时会 panic（群里只发指令、
 // 不 at 任何人时正是这种消息）。
+// shindanWordRule 匹配测定关键字：只有关键字本身，或关键字后跟空白再接目标名字。
+// 避免“卖萌是什么意思”“今日老婆是谁”等普通聊天误触发测定并占用浏览器。
+func shindanWordRule(word string) zero.Rule {
+	return func(ctx *zero.Ctx) bool {
+		if ctx == nil || ctx.Event == nil {
+			return false
+		}
+		plain := strings.TrimSpace(textutil.Plain(ctx))
+		if plain == word {
+			if ctx.State != nil {
+				ctx.State["args"] = ""
+			}
+			return true
+		}
+		if !strings.HasPrefix(plain, word) {
+			return false
+		}
+		rest := strings.TrimPrefix(plain, word)
+		r, _ := utf8.DecodeRuneInString(rest)
+		if !unicode.IsSpace(r) {
+			return false
+		}
+		if ctx.State != nil {
+			ctx.State["args"] = strings.TrimLeftFunc(rest, unicode.IsSpace)
+		}
+		return true
+	}
+}
+
 func measureTarget(ctx *zero.Ctx) (uid int64, name string) {
 	uid = ctx.Event.UserID
 

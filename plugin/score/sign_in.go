@@ -20,6 +20,7 @@ import (
 
 	"github.com/FloatTech/AnimeAPI/wallet"
 	nb "github.com/FloatTech/NanoBot/v2/internal"
+	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 	"github.com/FloatTech/floatbox/file"
 	"github.com/FloatTech/floatbox/web"
@@ -65,6 +66,15 @@ var signInLocks [64]sync.Mutex
 
 func signInLockOf(uid int64) *sync.Mutex {
 	return &signInLocks[uint64(uid)%uint64(len(signInLocks))]
+}
+
+// isSignBackgroundCommand 只匹配「获得签到背景」完整指令（可带 @xxx，Plain 会忽略 at 段）。
+// 普通聊天“获得签到背景了吗”等不再命中。
+func isSignBackgroundCommand(ctx *zero.Ctx) bool {
+	if ctx == nil || ctx.Event == nil {
+		return false
+	}
+	return strings.TrimSpace(textutil.Plain(ctx)) == "获得签到背景"
 }
 
 func init() {
@@ -220,13 +230,21 @@ func init() {
 		trySendImage(drawedFile, ctx)
 	})
 
-	engine.OnPrefix("获得签到背景", zero.OnlyGroup).Limit(ctxext.LimitByGroup).SetBlock(true).
+	engine.On("message", zero.OnlyGroup, isSignBackgroundCommand).Limit(ctxext.LimitByGroup).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
-			param := ctx.State["args"].(string)
+			// 指令没有文字参数，只支持可选 @xxx；忽略合成的前置 @机器人，找第一个非自己 at。
 			var uidStr string
-			if len(ctx.Event.Message) > 1 && ctx.Event.Message[1].Type == "at" {
-				uidStr = ctx.Event.Message[1].Data["qq"]
-			} else if param == "" {
+			for _, seg := range ctx.Event.Message {
+				if seg.Type != "at" {
+					continue
+				}
+				id, err := strconv.ParseInt(seg.Data["qq"], 10, 64)
+				if err == nil && id != 0 && id != ctx.Event.SelfID {
+					uidStr = seg.Data["qq"]
+					break
+				}
+			}
+			if uidStr == "" {
 				uidStr = strconv.FormatInt(ctx.Event.UserID, 10)
 			}
 			picFile := cachePath + uidStr + time.Now().Format("20060102") + ".png"

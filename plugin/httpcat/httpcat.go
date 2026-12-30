@@ -18,11 +18,36 @@ import (
 	_ "github.com/FloatTech/NanoBot/v2/plugin/prio"
 	ctrl "github.com/FloatTech/zbpctrl"
 	"github.com/FloatTech/zbputils/control"
+
+	"github.com/FloatTech/NanoBot/v2/internal/textutil"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 )
 
 var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+// parseHTTPCatCommand 严格匹配 http 指令：关键字 http 之后只能跟状态码数字
+// （允许无空格/有空格，如 http404 / http 404）。"http 请求失败了"、"http协议"、
+// "https://..." 等普通聊天或链接不匹配，避免误回复错误提示。
+func parseHTTPCatCommand(ctx *zero.Ctx) (string, bool) {
+	if ctx == nil || ctx.Event == nil {
+		return "", false
+	}
+	plain := strings.TrimSpace(textutil.Plain(ctx))
+	if !strings.HasPrefix(plain, "http") {
+		return "", false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(plain, "http"))
+	if rest == "" {
+		return "", false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return "", false
+		}
+	}
+	return rest, true
+}
 
 func init() {
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
@@ -30,15 +55,16 @@ func init() {
 		Brief:            "HTTP状态码猫图",
 		Help:             "- http <状态码>\n例: http 404",
 	})
-	engine.OnPrefix("http").SetBlock(true).Handle(func(ctx *zero.Ctx) {
-		statusCodeStr := strings.TrimSpace(ctx.State["args"].(string))
-		// 用户发出的 http/https 链接（如 https://example.com），不是 http 指令，静默忽略
-		if strings.HasPrefix(statusCodeStr, "s://") || strings.HasPrefix(statusCodeStr, "://") {
+	engine.On("message", func(ctx *zero.Ctx) bool {
+		_, ok := parseHTTPCatCommand(ctx)
+		return ok
+	}).SetBlock(true).Handle(func(ctx *zero.Ctx) {
+		statusCodeStr, ok := parseHTTPCatCommand(ctx)
+		if !ok {
 			return
 		}
 		statusCode, err := strconv.Atoi(statusCodeStr)
 		if err != nil {
-			ctx.SendChain(message.Text("请输入正确的HTTP状态码,例如: http 404"))
 			return
 		}
 		req, err := http.NewRequest(http.MethodGet, "https://http.cat/"+statusCodeStr, nil)
