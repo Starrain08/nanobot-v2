@@ -16,7 +16,6 @@ import (
 	"github.com/FloatTech/floatbox/math"
 	"github.com/FloatTech/gg"
 	"github.com/FloatTech/gg/factory"
-	"github.com/FloatTech/zbputils/control"
 	"github.com/FloatTech/zbputils/ctxext"
 	"github.com/FloatTech/zbputils/img/text"
 	"github.com/sirupsen/logrus"
@@ -27,7 +26,7 @@ import (
 // 可注入的加载函数：测试里可模拟联网失败/字体缺失，避免依赖网络与本地数据目录。
 var (
 	getPackFont = func() ([]byte, error) {
-		return file.GetLazyData(text.BoldFontFile, control.Md5File, true)
+		return file.GetLazyData(text.BoldFontFile, true)
 	}
 	loadEquipImage = func(name string) ([]byte, error) {
 		return loadMcFishData(name + ".png")

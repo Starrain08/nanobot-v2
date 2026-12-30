@@ -225,7 +225,7 @@ func init() {
 			canvas.SetRGB(1, 1, 1)
 			canvas.Clear()
 
-			data, err := file.GetLazyData(text.BoldFontFile, control.Md5File, true)
+			data, err := file.GetLazyData(text.BoldFontFile, true)
 			if err != nil {
 				ctx.SendChain(message.Text("[qqwife]ERROR: ", err))
 				return

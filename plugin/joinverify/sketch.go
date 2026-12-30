@@ -12,7 +12,6 @@ import (
 
 	"github.com/FloatTech/floatbox/file"
 	"github.com/FloatTech/gg"
-	"github.com/FloatTech/zbputils/control"
 	"golang.org/x/image/font"
 )
 
@@ -111,7 +110,7 @@ func sketchGrid(dc *gg.Context, w, h float64, rng *rand.Rand) {
 
 // loadHandFont 返回手写字体的字节（找不到返回 nil）。
 func loadHandFont() []byte {
-	data, err := file.GetLazyData("Font/FOT-Yuruka Std.ttf", control.Md5File, false)
+	data, err := file.GetLazyData("Font/FOT-Yuruka Std.ttf", false)
 	if err != nil || len(data) == 0 {
 		return nil
 	}
@@ -142,7 +141,7 @@ func findHandFont() string {
 			return p
 		}
 	}
-	data, err := file.GetLazyData("Font/FOT-Yuruka Std.ttf", control.Md5File, false)
+	data, err := file.GetLazyData("Font/FOT-Yuruka Std.ttf", false)
 	if err != nil || len(data) == 0 {
 		return ""
 	}

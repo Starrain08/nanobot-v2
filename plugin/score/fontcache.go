@@ -11,7 +11,6 @@ import (
 
 	"github.com/FloatTech/floatbox/file"
 	"github.com/FloatTech/gg"
-	"github.com/FloatTech/zbputils/control"
 	"github.com/FloatTech/zbputils/img/text"
 	"golang.org/x/image/font/opentype"
 )
@@ -123,7 +122,7 @@ func cachedAvatar(uid int64, raw []byte) (image.Image, bool) {
 // warmFonts 在后台把签到要用的字体先解析好，避免第一个用户吃冷启动。
 func warmFonts() {
 	for _, f := range []string{text.BoldFontFile, text.FontFile, text.GlowSansFontFile} {
-		data, err := file.GetLazyData(f, control.Md5File, true)
+		data, err := file.GetLazyData(f, true)
 		if err != nil {
 			continue
 		}

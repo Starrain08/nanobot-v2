@@ -21,7 +21,6 @@ import (
 	"github.com/FloatTech/floatbox/file"
 	"github.com/FloatTech/floatbox/web"
 	"github.com/FloatTech/gg"
-	"github.com/FloatTech/zbputils/control"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/host"
@@ -238,7 +237,7 @@ func downloadBackground() (image.Image, error) {
 
 // localBackground 读取随包发布的素材当兜底背景。
 func localBackground() (image.Image, error) {
-	data, err := file.GetLazyData("Control/kanban.png", control.Md5File, false)
+	data, err := file.GetLazyData("Control/kanban.png", false)
 	if err != nil {
 		return nil, err
 	}

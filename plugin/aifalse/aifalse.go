@@ -433,7 +433,7 @@ func runtimeMem() uint64 {
 
 // fontFace 加载控制台同款字体（GlowSans），本地命中就不联网。
 func fontFace(size float64) (font.Face, error) {
-	data, err := file.GetLazyData(text.GlowSansFontFile, control.Md5File, true)
+	data, err := file.GetLazyData(text.GlowSansFontFile, true)
 	if err != nil {
 		return nil, err
 	}

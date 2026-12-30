@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 
 	"github.com/FloatTech/floatbox/file"
-	"github.com/FloatTech/zbputils/control"
 	"github.com/FloatTech/zbputils/img/text"
 )
 
@@ -42,5 +41,5 @@ func boldFont() ([]byte, error) {
 		}
 	}
 	// 兜底：仍然走上游懒加载（服务器上如果配好了字体缓存也能用）
-	return file.GetLazyData(text.BoldFontFile, control.Md5File, true)
+	return file.GetLazyData(text.BoldFontFile, true)
 }

@@ -2151,7 +2151,7 @@ func parseFormation(raw string) (cardType, name string, ok bool)
 **现象二：文字类命令"文字消失"**
 
 根因不是画布透明，而是**字体拿不到**：所有文字命令都调
-`file.GetLazyData(text.BoldFontFile, control.Md5File, true)`，它会去 zbpdata
+`file.GetLazyData(text.BoldFontFile, true)`，它会去 zbpdata
 下载 md5 索引再拉 `Font/regular-bold.ttf`——这条链路现在返回 **530**，于是
 `你的/万能表情/采访/交个朋友` 等全部报 `status code: 530`（用户看到的是"没文字/失败"）。
 
