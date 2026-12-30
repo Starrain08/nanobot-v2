@@ -325,7 +325,7 @@ func sendResult(ctx *zero.Ctx, res *Result, targetUID, senderUID int64) {
 	}
 	// 测的是别人时，先说清是谁的结果
 	if targetUID != 0 && targetUID != senderUID {
-		ctx.SendChain(message.At(targetUID), message.Text("\n"+text))
+		ctx.SendChain(nb.MarkdownReplyTo(ctx, targetUID, text))
 	} else {
 		ctx.SendChain(message.Text(text))
 	}

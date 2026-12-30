@@ -172,7 +172,7 @@ func init() {
 		})
 
 	// 解塔罗牌
-	engine.On("message", tarotExplainRule, getTarot).SetBlock(true).Limit(ctxext.LimitByGroup).
+	engine.On("message", getTarot, tarotExplainRule).SetBlock(true).Limit(ctxext.LimitByGroup).
 		Handle(func(ctx *zero.Ctx) {
 			triggerTarotPrefetch()
 			name := strings.TrimSpace(strings.TrimPrefix(textutil.Plain(ctx), "解塔罗牌"))
@@ -385,8 +385,15 @@ func tarotExplainRule(ctx *zero.Ctx) bool {
 	if rest == "" {
 		return true
 	}
-	// 只接受“解塔罗牌 愚者”/“解塔罗牌：愚者”这类分隔写法；普通句子
-	// “解塔罗牌是什么意思”没有分隔符，不再误触发。
+	// 上游允许“解塔罗牌愚者”无空格连写：已知牌名放行。
+	name := strings.TrimSpace(rest)
+	name = strings.TrimSpace(strings.TrimPrefix(name, "："))
+	name = strings.TrimSpace(strings.TrimPrefix(name, ":"))
+	if _, known := infoMap[name]; known {
+		return true
+	}
+	// 未知牌名则必须有空白/冒号分隔才算指令（由 handler 回“没有找到”），
+	// 避免“解塔罗牌是什么意思”这类普通聊天误触发。
 	r, _ := utf8.DecodeRuneInString(rest)
 	return unicode.IsSpace(r) || r == '：' || r == ':'
 }

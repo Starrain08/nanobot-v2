@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/FloatTech/AnimeAPI/wallet"
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	"github.com/FloatTech/floatbox/file"
 	"github.com/FloatTech/floatbox/math"
 	"github.com/FloatTech/gg"
@@ -145,7 +146,7 @@ func init() {
 					}
 					index, err = strconv.Atoi(nextcmd)
 					if err != nil || index > len(articles)-1 {
-						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("请输入正确的序号"))
+						ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID, "请输入正确的序号"))
 						continue
 					}
 					sell = true
@@ -535,7 +536,7 @@ func init() {
 					}
 					index, err = strconv.Atoi(nextcmd)
 					if err != nil || index > len(thingInfos)-1 {
-						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("请输入正确的序号"))
+						ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID, "请输入正确的序号"))
 						continue
 					}
 					sell = true

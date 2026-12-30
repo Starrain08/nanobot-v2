@@ -12,6 +12,9 @@ func (h *harness) next() (reply, bool) {
 	case r := <-h.fp.Sent:
 		var out reply
 		_ = json.Unmarshal(r.Body, &out)
+		if out.Content == "" && out.Markdown.Content != "" {
+			out.Content = out.Markdown.Content
+		}
 		return out, true
 	case <-time.After(2 * time.Second):
 		return reply{}, false

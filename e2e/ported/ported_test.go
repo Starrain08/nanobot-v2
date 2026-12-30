@@ -31,9 +31,12 @@ import (
 
 // reply is one message the fake platform received.
 type reply struct {
-	Content string  `json:"content"`
-	MsgID   string  `json:"msg_id"`
-	MsgSeq  float64 `json:"msg_seq"`
+	Content  string `json:"content"`
+	Markdown struct {
+		Content string `json:"content"`
+	} `json:"markdown"`
+	MsgID  string  `json:"msg_id"`
+	MsgSeq float64 `json:"msg_seq"`
 }
 
 type harness struct {
@@ -79,6 +82,9 @@ func (h *harness) say(text string) (reply, bool) {
 	case r := <-h.fp.Sent:
 		var out reply
 		_ = json.Unmarshal(r.Body, &out)
+		if out.Content == "" && out.Markdown.Content != "" {
+			out.Content = out.Markdown.Content
+		}
 		return out, true
 	case <-time.After(2 * time.Second):
 		return reply{}, false

@@ -2,11 +2,13 @@
 package mcfish
 
 import (
+	"fmt"
 	"math/rand"
 	"strconv"
 	"strings"
 	"time"
 
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	"github.com/FloatTech/zbputils/ctxext"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
@@ -97,7 +99,7 @@ func init() {
 					}
 					index, err = strconv.Atoi(nextcmd)
 					if err != nil || index > len(articles)-1 {
-						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("请输入正确的序号"))
+						ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID, "请输入正确的序号"))
 						continue
 					}
 					check = true
@@ -235,7 +237,7 @@ func init() {
 					}
 					index, err = strconv.Atoi(nextcmd)
 					if err != nil || index > len(articles)-1 {
-						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("请输入正确的序号"))
+						ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID, "请输入正确的序号"))
 						continue
 					}
 					check = true
@@ -481,7 +483,7 @@ func init() {
 						}
 					}
 					if bad {
-						ctx.SendChain(message.At(ctx.Event.UserID), message.Text("请输入正确的序号（不能超过该序号的数量）\n", list))
+						ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID, "请输入正确的序号（不能超过该序号的数量）\n"+fmt.Sprint(list)))
 						continue
 					}
 					check = true

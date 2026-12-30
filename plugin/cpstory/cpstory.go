@@ -46,7 +46,7 @@ func getRandomCpStory() (cs cpstory) {
 
 func init() {
 	// 需要「接收所有消息」才能用：正文里 @ 的是别人，没开时消息根本到不了机器人。
-	guard.RequireRecvAll(`^组cp(?:$|[\s　])`)
+	guard.RequireRecvAll(`^组cp(?:$|[\s　]|\[CQ:)`)
 
 	engine := control.AutoRegister(&ctrl.Options[*zero.Ctx]{
 		DisableOnDefault: false,
@@ -84,7 +84,7 @@ func init() {
 	//
 	// 官方协议下，群消息只有"@机器人"或"开了接收所有消息"才会送到机器人；
 	// 所以普通群里的正确用法是「@机器人 组cp @甲 @乙」，这里两个都支持。
-	engine.OnRegex(`^组cp(?:\s+(.*))?$`, zero.OnlyGroup, getdb).SetBlock(true).
+	engine.On("message", isGroupCpCommand, zero.OnlyGroup, getdb).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {
 			var gong, shou string
 			if ids := atIDs(ctx); len(ids) >= 2 {
@@ -121,6 +121,25 @@ func init() {
 func cpArgs(ctx *zero.Ctx, keyword string) string {
 	plain := strings.TrimSpace(textutil.Plain(ctx))
 	return strings.TrimSpace(strings.TrimPrefix(plain, keyword))
+}
+
+// isGroupCpCommand 接受「组cp」完整指令、后跟空白/参数，或紧跟 at 段。
+// textutil.Plain 会忽略 at 段，所以「组cp@甲@乙」的纯文本就是「组cp」，能正常匹配；
+// 而“组cp是什么意思”这种紧接汉字的普通聊天不匹配。
+func isGroupCpCommand(ctx *zero.Ctx) bool {
+	if ctx == nil || ctx.Event == nil {
+		return false
+	}
+	plain := strings.TrimSpace(textutil.Plain(ctx))
+	if !strings.HasPrefix(plain, "组cp") {
+		return false
+	}
+	rest := strings.TrimPrefix(plain, "组cp")
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return unicode.IsSpace(r)
 }
 
 // isKeCpCommand 只接受「磕cp」或「磕cp + 空白 + 参数」；

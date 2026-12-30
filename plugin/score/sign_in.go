@@ -175,7 +175,7 @@ func init() {
 		level := sdb.GetScoreByUID(uid).Score + 1
 		if level > SCOREMAX {
 			level = SCOREMAX
-			ctx.SendChain(message.At(uid), message.Text("你的等级已经达到上限"))
+			ctx.SendChain(nb.MarkdownReplyTo(ctx, uid, "你的等级已经达到上限"))
 		}
 		err := sdb.InsertOrUpdateScoreByUID(uid, level)
 		lk.Unlock()

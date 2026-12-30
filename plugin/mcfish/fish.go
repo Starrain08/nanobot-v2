@@ -53,7 +53,7 @@ func init() {
 				return
 			}
 			if !ok {
-				ctx.SendChain(message.At(uid), message.Text("请装备鱼竿后钓鱼", err))
+				ctx.SendChain(nb.MarkdownReplyTo(ctx, uid, "请装备鱼竿后钓鱼"))
 				return
 			}
 			ctx.SendChain(message.Reply(ctx.Event.MessageID), message.Text("你尚未装备鱼竿,是否花费100购买鱼竿?\n回答\"是\"或\"否\""))
@@ -390,7 +390,10 @@ func init() {
 					}
 					logrus.Warnln("[mcfish] 上传鱼获图片失败，退回原生图片:", uerr)
 				}
-				ctx.SendChain(message.At(uid), message.Text("恭喜你钓到了", numberOfFish, thingName, "\n", msg), message.ImageBytes(pic))
+				// 回退路径也不能再用 message.At（官方群文本会原样显示 <@openid>）；
+				// 正文已经带 MarkdownAt，分两条发送：markdown 文本 + 原生图片。
+				ctx.SendChain(nb.MarkdownSegment(mdBody))
+				ctx.SendChain(message.ImageBytes(pic))
 				return
 			}
 			ctx.SendChain(nb.MarkdownSegment(mdBody))

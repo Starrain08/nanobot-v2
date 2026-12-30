@@ -76,7 +76,10 @@ func TestShindanAtSomeoneElse(t *testing.T) {
 			got = second
 		}
 	}
-	if !strings.Contains(got.Content, "<@") {
-		t.Fatalf("结果应以 @ 指向被测定的人: %q", got.Content)
+	if !strings.Contains(got.Content, `<qqbot-at-user id="U_TARGET"`) {
+		t.Fatalf("结果应以 markdown @ 指向被测定的人: %q", got.Content)
+	}
+	if strings.Contains(got.Content, "<@") {
+		t.Fatalf("不应使用会原样显示的旧式 <@openid>: %q", got.Content)
 	}
 }

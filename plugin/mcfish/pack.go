@@ -124,7 +124,7 @@ func init() {
 			return
 		}
 		msg := make(message.Message, 0, 20+len(thingList))
-		msg = append(msg, message.At(uid), message.Text("\n大类概率:\n"))
+		msg = append(msg, message.Text("【", ctx.CardOrNickName(uid), "】\n大类概率:\n"))
 		probableList := make([]int, 4)
 		for _, info := range articlesInfo.ZoneInfo {
 			switch info.Name {

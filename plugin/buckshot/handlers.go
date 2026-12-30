@@ -2,6 +2,8 @@ package buckshot
 
 import (
 	"math/rand"
+
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	"regexp"
 	"strconv"
 	"strings"
@@ -58,7 +60,7 @@ func handleJoinGame(ctx *zero.Ctx) {
 		hp:   6,
 	}
 	game.status = "full"
-	ctx.SendChain(message.Text("══恶魔轮盘══\n游戏开始\n玩家1：", game.player1.name, "(", game.player1.id, ")\n玩家2：", ctx.CardOrNickName(ctx.Event.UserID), "(", ctx.Event.UserID, ")\n由玩家1"), message.At(game.player1.id), message.Text("发送\"恶魔轮盘.开始游戏\"以开始游戏"))
+	ctx.SendChain(nb.MarkdownSegment("══恶魔轮盘══\n游戏开始\n玩家1：" + game.player1.name + "(" + strconv.FormatInt(game.player1.id, 10) + ")\n玩家2：" + ctx.CardOrNickName(ctx.Event.UserID) + "(" + strconv.FormatInt(ctx.Event.UserID, 10) + ")\n由玩家1" + nb.MarkdownAt(ctx, game.player1.id) + "发送\"恶魔轮盘.开始游戏\"以开始游戏"))
 }
 
 func handleStartGame(ctx *zero.Ctx) {
@@ -92,7 +94,9 @@ func handleStartGame(ctx *zero.Ctx) {
 		game.getPlayer(3 - game.currentTurn).items = append(game.getPlayer(3-game.currentTurn).items, getRandomItem(game.round))
 	}
 	firstPlayer := game.getPlayer(game.currentTurn)
-	ctx.SendChain(message.Text("══恶魔轮盘══\n游戏开始\n玩家1："), message.At(game.player1.id), message.Text("\n玩家2："), message.At(game.player2.id), message.Text("\n"), message.At(firstPlayer.id), message.Text("先手\n先手方获得", strconv.Itoa(itemCount-1), "个道具，后手方获得", strconv.Itoa(itemCount), "个道具\n枪内目前有", strconv.Itoa(countBullets(game.bullet, "实弹")), "发实弹和", strconv.Itoa(countBullets(game.bullet, "空包弹")), "发空包弹\n发送\"恶魔轮盘.对战信息\"以查看当前对战的游戏信息（如血量，道具等）"))
+	ctx.SendChain(nb.MarkdownSegment("══恶魔轮盘══\n游戏开始\n玩家1：" + nb.MarkdownAt(ctx, game.player1.id) +
+		"\n玩家2：" + nb.MarkdownAt(ctx, game.player2.id) +
+		"\n" + nb.MarkdownAt(ctx, firstPlayer.id) + "先手\n先手方获得" + strconv.Itoa(itemCount-1) + "个道具，后手方获得" + strconv.Itoa(itemCount) + "个道具\n枪内目前有" + strconv.Itoa(countBullets(game.bullet, "实弹")) + "发实弹和" + strconv.Itoa(countBullets(game.bullet, "空包弹")) + "发空包弹\n发送\"恶魔轮盘.对战信息\"以查看当前对战的游戏信息（如血量，道具等）"))
 }
 
 func handleBattleInfo(ctx *zero.Ctx) {
@@ -172,7 +176,7 @@ func handleEndGame(ctx *zero.Ctx) {
 		cancel()
 		delete(dontDispose, gid)
 	}
-	ctx.SendChain(message.Text("══恶魔轮盘══\n游戏已被"), message.At(ctx.Event.UserID), message.Text("结束"))
+	ctx.SendChain(nb.MarkdownSegment("══恶魔轮盘══\n游戏已被" + nb.MarkdownAt(ctx, ctx.Event.UserID) + "结束"))
 }
 
 func handleShoot(ctx *zero.Ctx) {
@@ -222,7 +226,7 @@ func handleShoot(ctx *zero.Ctx) {
 				if muteConfig.enabled && ctx.Event.GroupID != 0 {
 					ctx.SetGroupBan(ctx.Event.GroupID, player.id, int64(muteConfig.duration*60))
 				}
-				ctx.SendChain(message.Text(result), message.Text("\n══恶魔轮盘══\n"), message.At(player.id), message.Text("倒在了桌前\n"), message.At(game.getPlayer(3-game.currentTurn).id), message.Text("获得了胜利\n游戏结束"))
+				ctx.SendChain(nb.MarkdownSegment(result + "\n══恶魔轮盘══\n" + nb.MarkdownAt(ctx, player.id) + "倒在了桌前\n" + nb.MarkdownAt(ctx, game.getPlayer(3-game.currentTurn).id) + "获得了胜利\n游戏结束"))
 				return
 			}
 		} else {
@@ -236,7 +240,7 @@ func handleShoot(ctx *zero.Ctx) {
 				if muteConfig.enabled && ctx.Event.GroupID != 0 {
 					ctx.SetGroupBan(ctx.Event.GroupID, other.id, int64(muteConfig.duration*60))
 				}
-				ctx.SendChain(message.Text(result), message.Text("\n══恶魔轮盘══\n"), message.At(other.id), message.Text("倒在了桌前\n"), message.At(game.getPlayer(game.currentTurn).id), message.Text("获得了胜利\n游戏结束"))
+				ctx.SendChain(nb.MarkdownSegment(result + "\n══恶魔轮盘══\n" + nb.MarkdownAt(ctx, other.id) + "倒在了桌前\n" + nb.MarkdownAt(ctx, game.getPlayer(game.currentTurn).id) + "获得了胜利\n游戏结束"))
 				return
 			}
 		}
@@ -253,7 +257,7 @@ func handleShoot(ctx *zero.Ctx) {
 				game.currentTurn = 3 - game.currentTurn
 				player := game.getPlayer(game.currentTurn)
 				game.usedHandcuff = false
-				ctx.SendChain(message.Text(result), message.Text("\n接下来是"), message.At(player.id), message.Text("的回合"))
+				ctx.SendChain(nb.MarkdownSegment(result + "\n接下来是" + nb.MarkdownAt(ctx, player.id) + "的回合"))
 			} else {
 				other.handcuff = false
 				result += "\n因为对方被手铐铐住了，接下来还是你的回合"
@@ -337,7 +341,7 @@ func handleUseItem(ctx *zero.Ctx) {
 					if muteConfig.enabled && ctx.Event.GroupID != 0 {
 						ctx.SetGroupBan(ctx.Event.GroupID, otherPlayer.id, int64(muteConfig.duration*60))
 					}
-					ctx.SendChain(message.Text("\n══恶魔轮盘══\n"), message.At(otherPlayer.id), message.Text("倒在了桌前\n"), message.At(waitingPlayer.id), message.Text("获得了胜利\n游戏结束"))
+					ctx.SendChain(nb.MarkdownSegment("\n══恶魔轮盘══\n" + nb.MarkdownAt(ctx, otherPlayer.id) + "倒在了桌前\n" + nb.MarkdownAt(ctx, waitingPlayer.id) + "获得了胜利\n游戏结束"))
 				}
 				return
 			}
@@ -421,7 +425,7 @@ func handleUseItem(ctx *zero.Ctx) {
 			if muteConfig.enabled && ctx.Event.GroupID != 0 {
 				ctx.SetGroupBan(ctx.Event.GroupID, player.id, int64(muteConfig.duration*60))
 			}
-			ctx.SendChain(message.Text("\n══恶魔轮盘══\n"), message.At(player.id), message.Text("倒在了桌前\n"), message.At(game.getPlayer(3-game.currentTurn).id), message.Text("获得了胜利\n游戏结束"))
+			ctx.SendChain(nb.MarkdownSegment("\n══恶魔轮盘══\n" + nb.MarkdownAt(ctx, player.id) + "倒在了桌前\n" + nb.MarkdownAt(ctx, game.getPlayer(3-game.currentTurn).id) + "获得了胜利\n游戏结束"))
 		}
 		return
 	}

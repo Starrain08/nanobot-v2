@@ -235,18 +235,13 @@ func init() {
 			if err != nil {
 				ctx.SendChain(message.Text("[ERROR]:", err))
 			}
-			// 输出结果
-			ctx.SendChain(
-				message.Text(sendtext[2][rand.Intn(len(sendtext[2]))]),
-				message.At(uid),
-				message.Text("今天你的群"+choicetext+"是"),
-				message.Image(avatarURL(ctx, fiancee)).Add("cache", 0),
-				message.Text(
-					"\n",
-					"[", ctx.CardOrNickName(fiancee), "]",
-					"(", fiancee, ")哒\n当前你们好感度为", favor,
-				),
-			)
+			// 输出结果：官方群文本不支持 message.At，统一走 markdown @ + 内嵌头像。
+			ctx.SendChain(nb.MarkdownReplyTo(ctx, uid,
+				sendtext[2][rand.Intn(len(sendtext[2]))]+
+					"今天你的群"+choicetext+"是\n\n"+
+					avatarMarkdown(ctx, fiancee, ctx.CardOrNickName(fiancee))+
+					"**"+nameOr(ctx.CardOrNickName(fiancee))+"**（"+strconv.FormatInt(fiancee, 10)+"）哒\n\n当前你们好感度为 **"+strconv.Itoa(favor)+"**",
+			))
 		})
 	// 做媒技能
 	engine.OnMessage(zero.NewPattern(nil).Text(`做媒`).At().At().AsRule(), zero.OnlyGroup, zero.AdminPermission, getdb, checkMatchmaker).SetBlock(true).Limit(ctxext.LimitByUser).
@@ -299,19 +294,15 @@ func init() {
 			if err != nil {
 				ctx.SendChain(message.Text("[ERROR]:", err))
 			}
-			// 请大家吃席
-			ctx.SendChain(
-				message.At(uid),
-				message.Text("恭喜你成功撮合了一对CP\n\n"),
-				message.At(gayOne),
-				message.Text("今天你的群老婆是"),
-				message.Image(avatarURL(ctx, gayZero)).Add("cache", 0),
-				message.Text(
-					"\n",
-					"[", ctx.CardOrNickName(gayZero), "]",
-					"(", gayZero, ")哒",
-				),
-			)
+			// 请大家吃席：markdown @ + 内嵌头像，不再用会原样显示 <@openid> 的 message.At。
+			body := "恭喜你成功撮合了一对CP\n\n"
+			if at := nb.MarkdownAt(ctx, gayOne); at != "" {
+				body += at + "\n"
+			}
+			body += "今天你的群老婆是\n\n" +
+				avatarMarkdown(ctx, gayZero, ctx.CardOrNickName(gayZero)) +
+				"**" + nameOr(ctx.CardOrNickName(gayZero)) + "**（" + strconv.FormatInt(gayZero, 10) + "）哒"
+			ctx.SendChain(nb.MarkdownReplyTo(ctx, uid, body))
 		})
 	engine.OnFullMatchGroup([]string{"闹离婚", "办离婚"}, zero.OnlyGroup, getdb, checkDivorce).Limit(ctxext.LimitByUser).SetBlock(true).
 		Handle(func(ctx *zero.Ctx) {

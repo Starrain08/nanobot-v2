@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	ctrl "github.com/FloatTech/zbpctrl"
 	"github.com/FloatTech/zbputils/control"
 	zero "github.com/wdvxdr1123/ZeroBot"
@@ -259,7 +260,7 @@ func init() {
 				return
 			}
 			g.close()
-			ctx.SendChain(message.At(ctx.Event.UserID), message.Text("已终止轮盘赌"))
+			ctx.SendChain(nb.MarkdownReplyTo(ctx, ctx.Event.UserID, "已终止轮盘赌"))
 		})
 }
 
@@ -284,8 +285,8 @@ func runGame(ctx *zero.Ctx, g *game, first int64) {
 
 	// 先注册监听再发"现在请 X 开火"：否则玩家手快，第一枪可能落在
 	// 注册完成之前，那条消息会被兜底规则吃掉，表现就是"开火没反应"。
-	ctx.SendChain(message.Text("游戏开始, 轮盘容量为6, 但只填充了一发子弹, "+
-		"请参与游戏的双方轮流发送`开火`, 枪响结束后", "现在请"), message.At(first), message.Text("开火"))
+	ctx.SendChain(nb.MarkdownSegment("游戏开始, 轮盘容量为6, 但只填充了一发子弹, " +
+		"请参与游戏的双方轮流发送`开火`, 枪响结束后现在请" + nb.MarkdownAt(ctx, first) + "开火"))
 
 	warn := time.NewTimer(warnAfter)
 	defer warn.Stop()
@@ -302,7 +303,7 @@ func runGame(ctx *zero.Ctx, g *game, first int64) {
 			return
 		case e := <-stopRecv:
 			g.close()
-			ctx.SendChain(message.At(e.Event.UserID), message.Text("已终止轮盘赌"))
+			ctx.SendChain(nb.MarkdownReplyTo(ctx, e.Event.UserID, "已终止轮盘赌"))
 			return
 		case c := <-recv:
 			resetTimer(warn, warnAfter)
@@ -361,12 +362,12 @@ func fire(ctx *zero.Ctx, g *game, gameCtx *zero.Ctx) bool {
 		// 只剩最后一格：开枪的人知道自己必死，于是反手击毙下一位玩家。
 		// 这是上游原本的规则，不是 bug。
 		g.close()
-		ctx.SendChain(message.Text("你长舒了一口气, 并反手击毙了"), message.At(res.victim))
+		ctx.SendChain(nb.MarkdownSegment("你长舒了一口气, 并反手击毙了" + nb.MarkdownAt(ctx, res.victim)))
 		gameCtx.Event.UserID = res.victim
 		getTruthOrDare(gameCtx)
 		return true
 	}
-	ctx.SendChain(message.Text(aliveMsg[rand.Intn(len(aliveMsg))], ",轮到"), message.At(res.next), message.Text("开火"))
+	ctx.SendChain(nb.MarkdownSegment(aliveMsg[rand.Intn(len(aliveMsg))] + ",轮到" + nb.MarkdownAt(ctx, res.next) + "开火"))
 	return false
 }
 

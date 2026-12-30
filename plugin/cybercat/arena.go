@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/FloatTech/AnimeAPI/wallet"
+	nb "github.com/FloatTech/NanoBot/v2/internal"
 	zbmath "github.com/FloatTech/floatbox/math"
 	"github.com/FloatTech/zbputils/img/text"
 	"github.com/fumiama/jieba/util/helper"
@@ -105,7 +106,7 @@ func init() {
 			ctx.SendChain(message.Text(loser.Name, "好像并没有心情PK\n", winer.Name, "获得了比赛胜利"))
 			money := 10 + rand.Intn(int(math.Max(1, winer.Weight)))
 			if wallet.InsertWalletOf(winer.User, money) == nil {
-				ctx.SendChain(message.At(winer.User), message.Text("你家的喵喵为你赢得了", money))
+				ctx.SendChain(nb.MarkdownReplyTo(ctx, winer.User, "你家的喵喵为你赢得了"+strconv.Itoa(money)))
 			}
 			winer.ArenaTime = now
 			err = catdata.insert(gidStr, &winer)
@@ -140,25 +141,24 @@ func init() {
 		}
 		/***************************************************************/
 		winer, loser = pkweight(userInfo, duelInfo)
-		messageText := make(message.Message, 0, 3)
+		var body strings.Builder
 		if rand.Intn(2) == 0 {
-			messageText = append(messageText, message.Text("天啊,",
-				strconv.FormatFloat(winer.Weight, 'f', 2, 64), "kg的", winer.Name,
-				"完美的借力打力,将", strconv.FormatFloat(loser.Weight, 'f', 2, 64), "kg的", loser.Name, "打趴下了"))
+			body.WriteString("天啊," + strconv.FormatFloat(winer.Weight, 'f', 2, 64) + "kg的" + winer.Name +
+				"完美的借力打力,将" + strconv.FormatFloat(loser.Weight, 'f', 2, 64) + "kg的" + loser.Name + "打趴下了")
 		} else {
-			messageText = append(messageText, message.Text("精彩!", strconv.FormatFloat(winer.Weight, 'f', 2, 64), "kg的", winer.Name,
-				"利用了PK地形,让", strconv.FormatFloat(loser.Weight, 'f', 2, 64), "kg的", loser.Name, "认输了"))
+			body.WriteString("精彩!" + strconv.FormatFloat(winer.Weight, 'f', 2, 64) + "kg的" + winer.Name +
+				"利用了PK地形,让" + strconv.FormatFloat(loser.Weight, 'f', 2, 64) + "kg的" + loser.Name + "认输了")
 		}
 		money := 10 + rand.Intn(int(math.Max(1, winer.Weight)))
 		if wallet.InsertWalletOf(winer.User, money) == nil {
-			messageText = append(messageText, message.Text("\n"), message.At(winer.User), message.Text("\n", winer.Name, "为你赢得了", money))
+			body.WriteString("\n" + nb.MarkdownAt(ctx, winer.User) + "\n" + winer.Name + "为你赢得了" + strconv.Itoa(money))
 		} else {
-			messageText = append(messageText, message.Text("\n"), message.At(winer.User), message.Text("\n", winer.Name, "受伤了,所赚的钱全拿来疗伤了"))
+			body.WriteString("\n" + nb.MarkdownAt(ctx, winer.User) + "\n" + winer.Name + "受伤了,所赚的钱全拿来疗伤了")
 		}
 		if rand.Float64()*100 < math.Max(20, loser.Weight) {
 			loser.Weight -= math.Min(1, loser.Weight/10) * rand.Float64()
-			messageText = append(messageText, message.Text("\n"), message.At(loser.User),
-				message.Text("\n", loser.Name, "在PK中受伤了\n在医疗中心治愈过程中体重降低至", strconv.FormatFloat(loser.Weight, 'f', 2, 64)))
+			body.WriteString("\n" + nb.MarkdownAt(ctx, loser.User) + "\n" + loser.Name +
+				"在PK中受伤了\n在医疗中心治愈过程中体重降低至" + strconv.FormatFloat(loser.Weight, 'f', 2, 64))
 		}
 		// 注意 winer/loser 是值拷贝：必须更新 winer/loser 自己的 ArenaTime，
 		// 改原 userInfo/duelInfo 不会写回胜者/败者的记录，PK 冷却会失效。
@@ -172,7 +172,7 @@ func init() {
 		if err != nil {
 			ctx.SendChain(message.Text("[ERROR]:", err))
 		}
-		ctx.Send(messageText)
+		ctx.SendChain(nb.MarkdownSegment(body.String()))
 	})
 	engine.OnFullMatchGroup([]string{"猫猫排行榜", "喵喵排行榜"}, zero.OnlyGroup, getdb).SetBlock(true).Limit(limitByUser, rateLimited).Handle(func(ctx *zero.Ctx) {
 		gidStr := "group" + strconv.FormatInt(ctx.Event.GroupID, 10)
