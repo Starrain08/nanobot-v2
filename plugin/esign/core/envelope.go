@@ -18,6 +18,11 @@ const (
 	PublicKeyFormat = "nanobot-filesign-public-key/v1"
 
 	DigestDomain = "nanobot-filesign/v1"
+
+	// ModeHash 是流式哈希模式：签名对象为「算法 ID + SHA-256 + 文件大小」规范化消息。
+	ModeHash = "hash"
+	// ModeFile 是整文件模式：直接把完整文件字节作为签名算法的消息。
+	ModeFile = "file"
 )
 
 // Envelope 是自包含的分离式签名信封（可保存为 .sig 文件）。
@@ -33,6 +38,7 @@ const (
 // 计算文件摘要并检查大小；任何字节、算法或大小变化都会导致验证失败。
 type Envelope struct {
 	Format    string `json:"format"`
+	Mode      string `json:"mode,omitempty"` // hash（默认，兼容旧信封）| file
 	Algorithm string `json:"algorithm"`
 	KeyID     string `json:"key_id,omitempty"`
 	PublicKey string `json:"public_key"` // base64(StdEncoding) 公钥原始字节
@@ -99,9 +105,24 @@ func NormalizeSigID(id string) string {
 	return strings.ToUpper(strings.TrimSpace(id))
 }
 
+// EffectiveMode 返回签名的有效模式：旧信封没有 mode 字段时按 hash 处理。
+func (e *Envelope) EffectiveMode() string {
+	if e == nil {
+		return ModeHash
+	}
+	if strings.ToLower(strings.TrimSpace(e.Mode)) == ModeFile {
+		return ModeFile
+	}
+	return ModeHash
+}
+
 // Normalize 规范化信封中的大小写与空格（不改变签名原文）。
 func (e *Envelope) Normalize() {
 	e.Format = strings.TrimSpace(e.Format)
+	e.Mode = strings.ToLower(strings.TrimSpace(e.Mode))
+	if e.Mode == "" {
+		e.Mode = ModeHash // 旧版信封没有 mode 字段，按哈希模式处理
+	}
 	e.Algorithm = strings.ToLower(strings.TrimSpace(e.Algorithm))
 	e.KeyID = strings.ToUpper(strings.TrimSpace(e.KeyID))
 	e.FileName = strings.TrimSpace(e.FileName)
@@ -135,6 +156,9 @@ func ParseEnvelope(data []byte) (*Envelope, *Algorithm, []byte, []byte, error) {
 	if env.Format != EnvelopeFormat {
 		return nil, nil, nil, nil, fmt.Errorf("不支持的签名文件格式: %q", env.Format)
 	}
+	if env.Mode != ModeHash && env.Mode != ModeFile {
+		return nil, nil, nil, nil, fmt.Errorf("不支持的签名模式: %q（支持 hash 流式哈希 / file 整文件）", env.Mode)
+	}
 	alg, ok := Lookup(env.Algorithm)
 	if !ok {
 		return nil, nil, nil, nil, fmt.Errorf("不支持的签名算法: %q", env.Algorithm)
@@ -165,33 +189,91 @@ func ParseEnvelope(data []byte) (*Envelope, *Algorithm, []byte, []byte, error) {
 	return &env, alg, pub, sig, nil
 }
 
-// SignData 用指定密钥为文件内容生成信封。
-func SignData(key *KeyRecord, fileName string, data []byte) (*Envelope, error) {
+// KeyMaterial 解码密钥记录中的公私钥（内部辅助）。
+func keyMaterial(key *KeyRecord) (alg *Algorithm, pub, priv []byte, err error) {
 	if key == nil {
-		return nil, errors.New("nil key")
+		return nil, nil, nil, errors.New("nil key")
 	}
 	alg, ok := Lookup(key.Algorithm)
 	if !ok {
-		return nil, fmt.Errorf("不支持的签名算法: %q", key.Algorithm)
+		return nil, nil, nil, fmt.Errorf("不支持的签名算法: %q", key.Algorithm)
 	}
-	priv, err := base64.StdEncoding.DecodeString(key.PrivateKey)
+	priv, err = base64.StdEncoding.DecodeString(key.PrivateKey)
 	if err != nil || len(priv) == 0 {
-		return nil, errors.New("private key storage is corrupt")
+		return nil, nil, nil, errors.New("private key storage is corrupt")
 	}
-	pub, err := base64.StdEncoding.DecodeString(key.PublicKey)
+	pub, err = base64.StdEncoding.DecodeString(key.PublicKey)
 	if err != nil || len(pub) == 0 {
-		return nil, errors.New("public key storage is corrupt")
+		return nil, nil, nil, errors.New("public key storage is corrupt")
 	}
-	hash, size := HashBytes(data)
-	sig, err := alg.Sign(priv, DigestMessage(alg.ID, hash, size))
+	return alg, pub, priv, nil
+}
+
+// SignDigest 用流式哈希摘要（文件 SHA-256 + 大小）生成 hash 模式信封。
+func SignDigest(key *KeyRecord, fileName, sha256Hex string, size int64) (*Envelope, error) {
+	alg, pub, priv, err := keyMaterial(key)
+	if err != nil {
+		return nil, err
+	}
+	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
+	if len(sha256Hex) != sha256.Size*2 {
+		return nil, errors.New("invalid sha256 digest")
+	}
+	if _, err := hex.DecodeString(sha256Hex); err != nil {
+		return nil, errors.New("invalid sha256 digest")
+	}
+	if size < 0 {
+		return nil, errors.New("invalid file size")
+	}
+	sig, err := alg.Sign(priv, DigestMessage(alg.ID, sha256Hex, size))
 	if err != nil {
 		return nil, err
 	}
 	if len(sig) == 0 {
 		return nil, errors.New("empty signature")
 	}
-	env := &Envelope{
+	return &Envelope{
 		Format:    EnvelopeFormat,
+		Mode:      ModeHash,
+		Algorithm: alg.ID,
+		KeyID:     key.KeyID,
+		PublicKey: base64.StdEncoding.EncodeToString(pub),
+		FileName:  fileName,
+		FileSize:  size,
+		SHA256:    sha256Hex,
+		Signature: base64.StdEncoding.EncodeToString(sig),
+	}, nil
+}
+
+// SignData 兼容旧调用：计算文件 SHA-256 后生成 hash 模式信封。
+func SignData(key *KeyRecord, fileName string, data []byte) (*Envelope, error) {
+	hash, size := HashBytes(data)
+	return SignDigest(key, fileName, hash, size)
+}
+
+// SignWholeFile 用整文件模式生成信封：直接把整个文件字节交给签名算法签名。
+//
+// 对 RSA/ECDSA 来说其内部仍会按标准对消息做哈希；对 Ed25519/ML-DSA/SLH-DSA
+// 则是 pure 模式直接签完整文件消息。整文件模式需要调用方提供完整 data。
+func SignWholeFile(key *KeyRecord, fileName string, data []byte) (*Envelope, error) {
+	alg, pub, priv, err := keyMaterial(key)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.New("empty file")
+	}
+	hash, size := HashBytes(data)
+	sig, err := alg.Sign(priv, data)
+	if err != nil {
+		return nil, err
+	}
+	if len(sig) == 0 {
+		return nil, errors.New("empty signature")
+	}
+	return &Envelope{
+		Format:    EnvelopeFormat,
+		Mode:      ModeFile,
 		Algorithm: alg.ID,
 		KeyID:     key.KeyID,
 		PublicKey: base64.StdEncoding.EncodeToString(pub),
@@ -199,21 +281,11 @@ func SignData(key *KeyRecord, fileName string, data []byte) (*Envelope, error) {
 		FileSize:  size,
 		SHA256:    hash,
 		Signature: base64.StdEncoding.EncodeToString(sig),
-	}
-	return env, nil
+	}, nil
 }
 
-// VerifyData 验证签名信封与给定文件内容。
-//
-// 返回值：
-//   - verified: 密码学签名是否有效；
-//   - contentMatch: 文件大小与 SHA-256 是否和信封记录一致；
-//   - err: 信封结构/算法/解码错误。
-//
-// 文件内容不一致时返回 (false, false, nil)；内容一致但签名无效时返回
-// (false, true, nil)，调用方可据此给出不同提示。
-func VerifyData(env *Envelope, actualHash string, actualSize int64) (verified bool, contentMatch bool, err error) {
-	// 重新走一遍结构校验，防止调用方传入未校验或被篡改的 envelope。
+// VerifyHash 验证 hash（流式哈希）模式信封；只依赖摘要和大小，不需要完整文件。
+func VerifyHash(env *Envelope, actualHash string, actualSize int64) (verified bool, contentMatch bool, err error) {
 	raw, merr := json.Marshal(env)
 	if merr != nil {
 		return false, false, merr
@@ -221,6 +293,9 @@ func VerifyData(env *Envelope, actualHash string, actualSize int64) (verified bo
 	checked, alg, pub, sig, perr := ParseEnvelope(raw)
 	if perr != nil {
 		return false, false, perr
+	}
+	if checked.Mode != ModeHash {
+		return false, false, fmt.Errorf("签名模式不匹配：该签名是整文件模式（%s），不能按摘要模式验证", checked.Mode)
 	}
 	actualHash = strings.ToLower(strings.TrimSpace(actualHash))
 	if actualSize != checked.FileSize || actualHash != checked.SHA256 {
@@ -231,6 +306,48 @@ func VerifyData(env *Envelope, actualHash string, actualSize int64) (verified bo
 		return false, true, verr
 	}
 	return ok, true, nil
+}
+
+// VerifyWholeFile 验证整文件（file）模式信封；必须提供完整文件内容和其摘要/大小。
+// 先比较摘要与大小快速拒绝篡改，再用完整文件字节执行签名算法验证。
+func VerifyWholeFile(env *Envelope, data []byte, actualHash string, actualSize int64) (verified bool, contentMatch bool, err error) {
+	raw, merr := json.Marshal(env)
+	if merr != nil {
+		return false, false, merr
+	}
+	checked, alg, pub, sig, perr := ParseEnvelope(raw)
+	if perr != nil {
+		return false, false, perr
+	}
+	if checked.Mode != ModeFile {
+		return false, false, fmt.Errorf("签名模式不匹配：该签名是流式哈希模式（%s），不能按整文件模式验证", checked.Mode)
+	}
+	actualHash = strings.ToLower(strings.TrimSpace(actualHash))
+	if actualSize != checked.FileSize || actualHash != checked.SHA256 || int64(len(data)) != checked.FileSize {
+		return false, false, nil
+	}
+	ok, verr := alg.Verify(pub, data, sig)
+	if verr != nil {
+		return false, true, verr
+	}
+	return ok, true, nil
+}
+
+// VerifyData 验证签名信封与完整文件内容；按信封 mode 自动选择 hash/file 验证路径。
+func VerifyData(env *Envelope, data []byte) (verified bool, contentMatch bool, err error) {
+	actualHash, actualSize := HashBytes(data)
+	raw, merr := json.Marshal(env)
+	if merr != nil {
+		return false, false, merr
+	}
+	checked, _, _, _, perr := ParseEnvelope(raw)
+	if perr != nil {
+		return false, false, perr
+	}
+	if checked.Mode == ModeFile {
+		return VerifyWholeFile(env, data, actualHash, actualSize)
+	}
+	return VerifyHash(env, actualHash, actualSize)
 }
 
 // PublicKeyFileFromRecord 构造可导出的公钥文件内容。

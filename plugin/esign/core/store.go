@@ -16,12 +16,8 @@ import (
 )
 
 const (
-	// MaxKeysPerOwner 限制单个用户最多保存的密钥数，避免群聊里刷指令耗尽磁盘/CPU。
-	MaxKeysPerOwner = 20
 	// MaxSignatures 限制服务端保留的签名索引总数（超出淘汰最旧的）。
 	MaxSignatures = 5000
-	// MaxLabelRunes 是密钥标签最大字符数。
-	MaxLabelRunes = 32
 )
 
 // KeyRecord 是保存在机器人私有目录的签名密钥记录。
@@ -144,7 +140,7 @@ func copySigAndEnv(rec *SignatureRecord) *SignatureRecord {
 	return &c
 }
 
-// CreateKey 生成新密钥并落盘；同一用户最多 MaxKeysPerOwner 把。
+// CreateKey 生成新密钥并落盘；不再限制单用户密钥数量与标签长度。
 func (s *Store) CreateKey(ownerUID int64, alg *Algorithm, label string) (*KeyRecord, error) {
 	if ownerUID == 0 {
 		return nil, errors.New("无效的用户 ID")
@@ -153,28 +149,6 @@ func (s *Store) CreateKey(ownerUID int64, alg *Algorithm, label string) (*KeyRec
 		return nil, errors.New("无效的签名算法")
 	}
 	label = strings.TrimSpace(label)
-	if len([]rune(label)) > MaxLabelRunes {
-		return nil, fmt.Errorf("标签最长 %d 个字符", MaxLabelRunes)
-	}
-
-	// 先快速检查配额（真正写入前会在锁内再检查一次）。
-	s.mu.Lock()
-	err := s.ensureLoadedLocked()
-	if err == nil {
-		count := 0
-		for _, k := range s.state.Keys {
-			if k.OwnerUID == ownerUID {
-				count++
-			}
-		}
-		if count >= MaxKeysPerOwner {
-			err = fmt.Errorf("每人最多保存 %d 把签名密钥，请先删除不用的密钥", MaxKeysPerOwner)
-		}
-	}
-	s.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
 
 	// 密钥生成（RSA / SLH-DSA 可能较慢）放在锁外，不阻塞其他用户。
 	pub, priv, err := alg.KeyGen()
@@ -189,15 +163,6 @@ func (s *Store) CreateKey(ownerUID int64, alg *Algorithm, label string) (*KeyRec
 	defer s.mu.Unlock()
 	if err := s.ensureLoadedLocked(); err != nil {
 		return nil, err
-	}
-	count := 0
-	for _, k := range s.state.Keys {
-		if k.OwnerUID == ownerUID {
-			count++
-		}
-	}
-	if count >= MaxKeysPerOwner {
-		return nil, fmt.Errorf("每人最多保存 %d 把签名密钥，请先删除不用的密钥", MaxKeysPerOwner)
 	}
 	var id string
 	for attempt := 0; attempt < 16; attempt++ {
