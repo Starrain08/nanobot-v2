@@ -1,13 +1,16 @@
 package core
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAlgorithmRegistryAndCategories(t *testing.T) {
@@ -126,7 +129,7 @@ func TestEnvelopeValidationRejectsMalformed(t *testing.T) {
 	cases := map[string]func(*Envelope){
 		"bad format":     func(e *Envelope) { e.Format = "other" },
 		"bad algorithm":  func(e *Envelope) { e.Algorithm = "md5" },
-		"bad hash":       func(e *Envelope) { e.SHA256 = "zz" },
+		"bad hash":       func(e *Envelope) { e.Digest = "zz" },
 		"bad public key": func(e *Envelope) { e.PublicKey = "!!!" },
 		"bad signature":  func(e *Envelope) { e.Signature = "!!!" },
 		"short pub":      func(e *Envelope) { e.PublicKey = base64.StdEncoding.EncodeToString([]byte("x")) },
@@ -331,7 +334,7 @@ func TestLegacyEnvelopeWithoutModeIsHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := &Envelope{
-		Format: EnvelopeFormat, Algorithm: alg.ID, KeyID: key.KeyID,
+		Format: LegacyEnvelopeFormat, Algorithm: alg.ID, KeyID: key.KeyID,
 		PublicKey: key.PublicKey, FileName: "legacy.bin", FileSize: s, SHA256: h,
 		Signature: base64.StdEncoding.EncodeToString(sig),
 	}
@@ -362,5 +365,198 @@ func TestStoreKeyCountAndLabelLimitsLifted(t *testing.T) {
 	keys, err := st.ListKeys(1234)
 	if err != nil || len(keys) != 25 {
 		t.Fatalf("ListKeys len=%d err=%v, want 25", len(keys), err)
+	}
+}
+
+// 标准 prehash 模式：HashML-DSA / HashSLH-DSA / Ed25519ph / 标准 ECDSA-RSA，
+// 覆盖 SHA-256/384/512 以及文件元数据、时间、nonce 的 v2 信封。
+func TestStandardPrehashAllAlgorithmsAndHashes(t *testing.T) {
+	data := []byte("metadata and standard prehash test payload")
+	for _, alg := range ListAlgorithms() {
+		alg := alg
+		t.Run(alg.ID, func(t *testing.T) {
+			pub, priv, err := alg.KeyGen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := &KeyRecord{
+				KeyID: "K0123456789AB", OwnerUID: 9, Algorithm: alg.ID,
+				PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv),
+			}
+			for _, hname := range []string{HashSHA256, HashSHA384, HashSHA512} {
+				hashHex, size, err := HashBytesWithAlg(data, hname)
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now().Unix()
+				nonceBytes := make([]byte, 16)
+				if _, err := rand.Read(nonceBytes); err != nil {
+					t.Fatal(err)
+				}
+				env, err := SignArtifact(SignParams{
+					Key: key, Mode: ModeHash, Prehash: PrehashStandard, HashAlg: hname,
+					FileName: "doc.txt", ContentType: "text/plain", FileSize: size, Digest: hashHex,
+					IssuedAt: now, ExpiresAt: now + 3600, Nonce: hex.EncodeToString(nonceBytes),
+				})
+				if err != nil {
+					t.Fatalf("SignArtifact standard %s: %v", hname, err)
+				}
+				if env.Format != EnvelopeFormat || env.Prehash != PrehashStandard || env.HashAlg != hname {
+					t.Fatalf("unexpected envelope metadata: format=%s prehash=%s hash=%s", env.Format, env.Prehash, env.HashAlg)
+				}
+				if env.KeyFingerprint != Fingerprint(pub) {
+					t.Fatal("key fingerprint mismatch")
+				}
+				raw, err := MarshalEnvelope(env)
+				if err != nil {
+					t.Fatal(err)
+				}
+				parsed, _, _, _, err := ParseEnvelope(raw)
+				if err != nil {
+					t.Fatalf("ParseEnvelope: %v", err)
+				}
+				res, err := VerifyArtifact(parsed, nil, hashHex, size, "doc.txt", "text/plain")
+				if err != nil || !res.CryptoValid || !res.ContentMatch || !res.MetadataMatch || res.Legacy {
+					t.Fatalf("VerifyArtifact standard: %+v err=%v", res, err)
+				}
+				// 元数据被改动：metadata match 失败，不能验证通过
+				res, err = VerifyArtifact(parsed, nil, hashHex, size, "renamed.txt", "text/plain")
+				if err != nil || res.CryptoValid || res.MetadataMatch {
+					t.Fatalf("metadata mismatch should fail: %+v err=%v", res, err)
+				}
+				// 若强行改信封里的文件名而不改签名，元数据签名失败
+				bad := *parsed
+				bad.FileName = "renamed.txt"
+				res, err = VerifyArtifact(&bad, nil, hashHex, size, "renamed.txt", "text/plain")
+				if err != nil || res.CryptoValid {
+					t.Fatalf("tampered manifest should fail signature: %+v err=%v", res, err)
+				}
+			}
+		})
+	}
+}
+
+// 整文件模式也必须同时验证整文件签名与元数据签名。
+func TestWholeFileV2MetadataAndStandardPrehash(t *testing.T) {
+	data := []byte("whole-file-v2-metadata-payload")
+	alg, _ := Lookup("ml-dsa-65")
+	pub, priv, err := alg.KeyGen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := &KeyRecord{KeyID: "K0123456789AB", OwnerUID: 5, Algorithm: alg.ID, PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv)}
+	now := time.Now().Unix()
+	nonce, _ := RandomNonce()
+	env, err := SignArtifact(SignParams{
+		Key: key, Mode: ModeFile, Prehash: PrehashStandard, HashAlg: HashSHA512,
+		FileName: "photo.png", ContentType: "image/png", FileSize: int64(len(data)), Data: data,
+		IssuedAt: now, ExpiresAt: now + 600, Nonce: nonce,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, _, _ := HashBytesWithAlg(data, HashSHA512)
+	res, err := VerifyArtifact(env, data, digest, int64(len(data)), "photo.png", "image/png")
+	if err != nil || !res.CryptoValid || !res.ContentMatch || !res.MetadataMatch {
+		t.Fatalf("whole v2 valid: %+v err=%v", res, err)
+	}
+	// 改文件名：元数据不匹配
+	res, _ = VerifyArtifact(env, data, digest, int64(len(data)), "other.png", "image/png")
+	if res.CryptoValid || res.MetadataMatch {
+		t.Fatalf("whole v2 rename should fail: %+v", res)
+	}
+	// 改信封文件名（保持签名不动）：元数据签名不通过
+	badName := *env
+	badName.FileName = "other.png"
+	res, _ = VerifyArtifact(&badName, data, digest, int64(len(data)), "other.png", "image/png")
+	if res.CryptoValid {
+		t.Fatal("tampered manifest filename should fail metadata signature")
+	}
+	// 改文件内容：内容与整文件签名失败
+	tampered := append([]byte(nil), data...)
+	tampered[0] ^= 1
+	badDigest, _, _ := HashBytesWithAlg(tampered, HashSHA512)
+	res, _ = VerifyArtifact(env, tampered, badDigest, int64(len(tampered)), "photo.png", "image/png")
+	if res.CryptoValid || res.ContentMatch {
+		t.Fatalf("whole v2 tampered content should fail: %+v", res)
+	}
+}
+
+// 设置、信任列表与重放记录持久化。
+func TestStoreSettingsTrustAndReplay(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStore(dir)
+	def, err := st.GetSettings(123)
+	if err != nil || def.HashAlg != HashSHA256 || def.Prehash != PrehashLegacy || def.KeyTrust != KeyTrustStrict || def.Replay != ReplayStrict || def.TTLSeconds != DefaultTTLSeconds {
+		t.Fatalf("default settings unexpected: %+v err=%v", def, err)
+	}
+	cfg := ScopeSettings{HashAlg: "SHA-512", Prehash: "standard", KeyTrust: "首次信任", Replay: "strict", TTLSeconds: 3600}
+	if err := st.SaveSettings(123, cfg); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	st2 := NewStore(dir)
+	got, err := st2.GetSettings(123)
+	if err != nil || got.HashAlg != HashSHA512 || got.Prehash != PrehashStandard || got.KeyTrust != KeyTrustTOFU || got.TTLSeconds != 3600 {
+		t.Fatalf("settings after reload: %+v err=%v", got, err)
+	}
+
+	// 生成密钥自动信任本人
+	alg, _ := Lookup("ed25519")
+	k, err := st2.CreateKey(55, alg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubBytes, _ := base64.StdEncoding.DecodeString(k.PublicKey)
+	fp := Fingerprint(pubBytes)
+	if ok, conflict, err := st2.IsTrusted(55, fp, k.KeyID); err != nil || !ok || conflict {
+		t.Fatalf("own generated key should be auto trusted: ok=%v conflict=%v err=%v", ok, conflict, err)
+	}
+	if ok, _, _ := st2.IsTrusted(56, fp, k.KeyID); ok {
+		t.Fatal("other user should not inherit trust")
+	}
+	// 显式信任外部密钥，并检查 keyID↔fingerprint 绑定冲突
+	otherFP := "0123456789ABCDEF"
+	if err := st2.TrustKey(56, otherFP, "KABCDEF012345", "ml-dsa-65"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, conflict, _ := st2.IsTrusted(56, otherFP, "KABCDEF012345"); !ok || conflict {
+		t.Fatal("explicit trust failed")
+	}
+	if _, conflict, _ := st2.IsTrusted(56, "FEDCBA9876543210", "KABCDEF012345"); !conflict {
+		t.Fatal("reused keyID with different fingerprint should report conflict")
+	}
+	if err := st2.TrustKey(56, "FEDCBA9876543210", "KABCDEF012345", ""); err == nil {
+		t.Fatal("trusting different fp with same keyID should fail")
+	}
+	if list, _ := st2.ListTrusted(56); len(list) != 1 {
+		t.Fatalf("ListTrusted len=%d", len(list))
+	}
+	if err := st2.UntrustKey(56, "KABCDEF012345"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, _ := st2.IsTrusted(56, otherFP, ""); ok {
+		t.Fatal("untrust failed")
+	}
+
+	// 已用签名记录持久化 + 过期清理
+	if used, _ := st2.IsSignatureUsed(100, "S0123456789AB"); used {
+		t.Fatal("new sig should not be used")
+	}
+	now := time.Now().Unix()
+	if already, err := st2.MarkSignatureUsed(100, "S0123456789AB", now+3600, now); err != nil || already {
+		t.Fatalf("first mark: already=%v err=%v", already, err)
+	}
+	if already, err := st2.MarkSignatureUsed(100, "S0123456789AB", now+3600, now); err != nil || !already {
+		t.Fatalf("second mark should be replay: already=%v err=%v", already, err)
+	}
+	if used, _ := st2.IsSignatureUsed(100, "S0123456789AB"); !used {
+		t.Fatal("used should persist")
+	}
+	if used, _ := st2.IsSignatureUsed(101, "S0123456789AB"); used {
+		t.Fatal("different scope should be independent")
+	}
+	// 过期记录自动清理
+	if already, err := st2.MarkSignatureUsed(100, "S0123456789AB", now+3600, now+7200); err != nil || already {
+		t.Fatalf("expired used record should be pruned: already=%v err=%v", already, err)
 	}
 }

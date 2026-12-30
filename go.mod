@@ -26,8 +26,9 @@ require (
 	github.com/wcharczuk/go-chart/v2 v2.1.2
 	github.com/wdvxdr1123/ZeroBot v1.8.3-0.20260407110317-d207de3b6c79
 	golang.org/x/image v0.38.0
-	golang.org/x/net v0.56.0
+	golang.org/x/net v0.65.0
 	gopkg.in/yaml.v3 v3.0.1
+	gosuda.org/pqc v0.1.0
 	modernc.org/sqlite v1.41.0
 )
 
@@ -58,9 +59,9 @@ require (
 	github.com/tklauser/go-sysconf v0.3.16 // indirect
 	github.com/tklauser/numcpus v0.11.0 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
-	golang.org/x/crypto v0.54.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
-	golang.org/x/text v0.40.0 // indirect
+	golang.org/x/crypto v0.62.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	modernc.org/libc v1.67.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect

@@ -1,19 +1,21 @@
 // Package esign 文件/图片签名校验插件（经典非对称 + 后量子签名）。
 //
-// 两种签名模式：
-//   - hash（流式哈希，默认）：边下载边写临时文件并更新 SHA-256，只对
-//     「算法 ID + SHA-256 + 文件大小」规范化摘要消息签名，适合大文件；
-//   - file（整文件）：下载到临时缓存后，把完整文件字节作为签名算法的消息，
-//     适合需要标准 pure 模式互通或整文件直接签名的场景。
-//
-// 签名在后台任务中执行：先下载到 data/esign/tmp 临时缓存，处理完成后无论成功
-// 失败都会删除临时文件，再返回签名结果和 .sig 分离式签名信封。默认限制与超时
-// 可通过环境变量调整（见常量与 env 读取）。
+// 安全设计：
+//   - v2 信封签名为哈希模式（流式摘要）与整文件模式（raw pure 文件签名 +
+//     元数据清单签名）双模式；
+//   - 元数据（文件名、媒体类型、大小、摘要、算法、密钥指纹、签发/过期时间、
+//     nonce）全部进入规范化清单签名，改名/改时间/替换元数据均会验签失败；
+//   - 标准 prehash 模式：HashML-DSA（FIPS 204）、HashSLH-DSA（FIPS 205）、
+//     Ed25519ph（RFC 8032），RSA-PSS/ECDSA 使用所选 SHA-256/384/512 标准哈希签名；
+//   - 密钥信任：严格（默认，需显式信任公钥指纹）/首次信任 TOFU/宽松；自己生成的
+//     密钥自动加入本人信任列表；
+//   - 重放防护：v2 信封带签发时间、过期时间、随机 nonce；默认严格模式下同一
+//     验签作用域内每个签名只能使用一次，过期签名拒绝；
+//   - 后台签名/验签：先流式下载到临时缓存，完成/失败后自动删除临时文件。
 package esign
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -44,39 +46,37 @@ import (
 )
 
 const (
-	// MaxSignatureFileBytes 是导入的 .sig 文件大小上限。
-	// 现有算法中最大的 SLH-DSA-SHA2-128f 签名约 17KB，16MiB 足够宽松。
 	MaxSignatureFileBytes int64 = 16 << 20
 
 	defaultMaxFileMB       = 512
 	defaultWholeFileMaxMB  = 256
 	defaultConcurrency     = 2
 	defaultDownloadTimeout = 10 * time.Minute
+	clockSkewSeconds       = 300
 )
 
 var (
 	engine = control.AutoRegister(&ctrl.Options[*zero.Ctx]{
 		DisableOnDefault: false,
-		Brief:            "文件/图片签名校验（经典 + 后量子）",
+		Brief:            "文件/图片签名校验（经典 + 后量子，元数据/信任/防重放）",
 		Help: "- 签名算法：查看支持的经典非对称/后量子签名算法\n" +
 			"- 签名帮助：完整用法\n" +
-			"- 签名密钥生成 <算法> [标签]：生成签名密钥（私钥仅保存在机器人私有目录）\n" +
+			"- 签名设置 ...：查看/调整摘要算法、prehash、密钥信任、重放保护、有效期与信任列表\n" +
+			"- 签名密钥生成 <算法> [标签]：生成密钥（私钥只保存在机器人私有目录）\n" +
 			"- 签名密钥列表 / 签名公钥 <密钥编号> / 签名密钥删除 <密钥编号>\n" +
-			"- 文件签名 [密钥编号] [附件序号] [整文件]：流式哈希签名（默认）；追加「整文件」切换到整文件模式\n" +
-			"- 整文件签名 [密钥编号] [附件序号]：整文件模式签名\n" +
-			"- 签名导入 [附件序号] / 签名详情 <签名编号>\n" +
-			"- 文件验签 <签名编号> [附件序号]：自动按签名信封模式验证\n" +
-			"说明：签名在后台执行；签名文件先临时缓存，完成后自动删除。语音/视频暂不支持。\n",
+			"- 文件签名 [密钥编号] [附件序号] [整文件]：流式哈希或整文件签名（后台处理）\n" +
+			"- 整文件签名 [密钥编号] [附件序号]：整文件模式\n" +
+			"- 签名导入 [附件序号] / 文件验签 <签名编号> [附件序号] / 签名详情 <签名编号>\n",
 		PrivateDataFolder: "esign",
 	})
 
 	storeOnce sync.Once
 	sigStore  *core.Store
 
-	maxFileBytes      = int64(envInt("NB_ESIGN_MAX_FILE_MB", defaultMaxFileMB)) << 20
-	wholeFileMaxBytes = int64(envInt("NB_ESIGN_WHOLE_FILE_MAX_MB", defaultWholeFileMaxMB)) << 20
-	downloadTimeout   = envDuration("NB_ESIGN_DOWNLOAD_TIMEOUT", defaultDownloadTimeout)
-	jobSlots          = make(chan struct{}, envInt("NB_ESIGN_CONCURRENCY", defaultConcurrency))
+	maxFileBytes      int64
+	wholeFileMaxBytes int64
+	downloadTimeout   time.Duration
+	jobSlots          chan struct{}
 	wholeFileSem      = make(chan struct{}, 1)
 	jobMu             sync.Mutex
 	busyUsers         = map[int64]bool{}
@@ -107,23 +107,18 @@ func init() {
 	downloadTimeout = envDuration("NB_ESIGN_DOWNLOAD_TIMEOUT", defaultDownloadTimeout)
 	jobSlots = make(chan struct{}, envInt("NB_ESIGN_CONCURRENCY", defaultConcurrency))
 
-	// 连接/响应头 30 秒超时；总下载超时由 downloadTimeout 控制（大文件需要更久）。
 	httpCli = &http.Client{
 		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
 			ExpectContinueTimeout: 5 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
 			MaxIdleConns:          32,
-			DisableCompression:    true, // 附件按原始字节哈希/签名，禁止自动 gzip 解压
+			DisableCompression:    true,
 		},
 	}
-
 	engine.On("message", isEsignCommand).SetBlock(true).Handle(dispatch)
 }
 
@@ -135,11 +130,14 @@ func getStore() *core.Store {
 	return sigStore
 }
 
-func tmpDirPath() string {
-	return filepath.Join(engine.DataFolder(), "tmp")
+func tmpDirPath() string { return filepath.Join(engine.DataFolder(), "tmp") }
+func scopeIDForCtx(ctx *zero.Ctx) int64 {
+	if ctx.Event.GroupID != 0 {
+		return ctx.Event.GroupID
+	}
+	return -ctx.Event.UserID
 }
 
-// cleanupStaleTemps 清理进程异常退出可能遗留的临时文件（超过 1 小时）。
 func cleanupStaleTemps() {
 	entries, err := os.ReadDir(tmpDirPath())
 	if err != nil {
@@ -157,7 +155,6 @@ func cleanupStaleTemps() {
 	}
 }
 
-// tryStartJob 做全局并发槽 + 单用户互斥保护；不阻塞事件处理，忙时直接返回提示。
 func tryStartJob(uid int64) (release func(), busyReason string) {
 	jobMu.Lock()
 	defer jobMu.Unlock()
@@ -186,7 +183,6 @@ type command struct {
 	rest string
 }
 
-// parseCommand 严格解析签名插件指令：关键字后必须是结尾或空白，避免普通聊天误触发。
 func parseCommand(ctx *zero.Ctx) (command, bool) {
 	if ctx == nil || ctx.Event == nil {
 		return command{}, false
@@ -200,7 +196,7 @@ func parseCommand(ctx *zero.Ctx) (command, bool) {
 			return command{name: name}, true
 		}
 	}
-	for _, name := range []string{"签名密钥生成", "签名密钥删除", "签名公钥", "文件签名", "整文件签名", "文件验签", "签名导入", "签名详情"} {
+	for _, name := range []string{"签名密钥生成", "签名密钥删除", "签名公钥", "文件签名", "整文件签名", "文件验签", "签名导入", "签名详情", "签名设置"} {
 		if plain == name {
 			return command{name: name}, true
 		}
@@ -229,8 +225,7 @@ func replyError(ctx *zero.Ctx, format string, args ...interface{}) {
 }
 
 func sendFile(ctx *zero.Ctx, name string, data []byte) {
-	ref := "base64://" + base64.StdEncoding.EncodeToString(data)
-	ctx.SendChain(message.File(ref, name))
+	ctx.SendChain(message.File("base64://"+base64.StdEncoding.EncodeToString(data), name))
 }
 
 func modeDisplay(mode string) string {
@@ -238,6 +233,49 @@ func modeDisplay(mode string) string {
 		return "整文件签名（file）"
 	}
 	return "流式哈希签名（hash）"
+}
+
+func prehashDisplay(p string) string {
+	if p == core.PrehashStandard {
+		return "标准 prehash（HashML-DSA/HashSLH-DSA/Ed25519ph/标准ECDSA-RSA）"
+	}
+	return "兼容 pure 签名（legacy）"
+}
+
+func hashDisplay(h string) string {
+	switch h {
+	case core.HashSHA384:
+		return "SHA-384"
+	case core.HashSHA512:
+		return "SHA-512"
+	default:
+		return "SHA-256"
+	}
+}
+
+func trustDisplay(t string) string {
+	switch t {
+	case core.KeyTrustTOFU:
+		return "首次信任（TOFU）"
+	case core.KeyTrustOff:
+		return "宽松（不校验信任）"
+	default:
+		return "严格（需显式信任公钥指纹）"
+	}
+}
+
+func replayDisplay(r string) string {
+	if r == core.ReplayOff {
+		return "关闭（仅校验有效期）"
+	}
+	return "开启（一次使用+有效期）"
+}
+
+func fmtUnix(ts int64) string {
+	if ts <= 0 {
+		return "（无）"
+	}
+	return time.Unix(ts, 0).Format("2006-01-02 15:04:05")
 }
 
 func dispatch(ctx *zero.Ctx) {
@@ -250,6 +288,8 @@ func dispatch(ctx *zero.Ctx) {
 		reply(ctx, helpText())
 	case "签名算法":
 		reply(ctx, algorithmText())
+	case "签名设置":
+		handleSettings(ctx, cmd.rest)
 	case "签名密钥生成":
 		handleGenerateKey(ctx, cmd.rest)
 	case "签名密钥列表":
@@ -276,27 +316,31 @@ func dispatch(ctx *zero.Ctx) {
 func helpText() string {
 	return fmt.Sprintf("【文件/图片签名校验】\n"+
 		"支持算法：签名算法\n"+
-		"1) 生成密钥：签名密钥生成 <算法> [标签]\n"+
-		"   例：签名密钥生成 ed25519 我的日常签名\n"+
-		"   例：签名密钥生成 ml-dsa-65 后量子签名\n"+
+		"★ 安全增强（v2 信封）：\n"+
+		"  - 元数据签名：文件名、媒体类型、文件大小、内容摘要、算法、密钥指纹、签发/过期时间、nonce 均纳入签名，改名/改元数据/过期/重复使用均可识别。\n"+
+		"  - 密钥信任：默认严格；自己生成的密钥自动信任本人。别人的公钥需先确认指纹并发送：签名设置 信任指纹 <16位指纹> [密钥编号]。\n"+
+		"  - 重放保护：v2 信封有签发时间/过期时间/nonce；默认严格模式同一验签作用域每个签名只能使用一次。\n"+
+		"1) 查看/设置（修改安全选项需要群管理员或超管；私聊本人可用）：\n"+
+		"   签名设置\n"+
+		"   签名设置 哈希算法 SHA-256|SHA-384|SHA-512\n"+
+		"   签名设置 prehash 兼容|标准    （标准=HashML-DSA / HashSLH-DSA / Ed25519ph / 标准ECDSA-RSA）\n"+
+		"   签名设置 密钥信任 严格|首次信任|宽松\n"+
+		"   签名设置 重放保护 开启|关闭\n"+
+		"   签名设置 有效期 24h\n"+
+		"   签名设置 信任指纹 <指纹> [密钥编号] / 信任密钥 <密钥编号> / 取消信任 <指纹|密钥编号> / 信任列表（个人信任，任何人可用）\n"+
+		"2) 生成密钥：签名密钥生成 <算法> [标签]\n"+
 		"   私钥只保存在机器人私有目录，不会发到聊天；公钥以 .pub 文件附回。\n"+
-		"2) 文件签名：同一条消息附带或引用文件/图片，发送：\n"+
-		"   文件签名 [密钥编号] [附件序号]\n"+
-		"   只有一个密钥时可省略编号；只有一个附件时可省略序号。\n"+
-		"   默认是流式哈希模式（对算法ID+SHA-256+大小签名，推荐大文件）。\n"+
-		"   追加「整文件」或使用「整文件签名」切换到整文件模式：\n"+
-		"   文件签名 <密钥编号> <附件序号> 整文件\n"+
+		"3) 文件签名（后台）：附带/引用文件或图片发送：\n"+
+		"   文件签名 [密钥编号] [附件序号] [整文件]   （默认流式哈希）\n"+
 		"   整文件签名 [密钥编号] [附件序号]\n"+
-		"3) 文件验签：附带或引用文件/图片，发送：\n"+
-		"   文件验签 <签名编号> [附件序号]\n"+
-		"   验证时自动按 .sig 信封里的模式（hash 或 file）校验。\n"+
-		"4) 导入外部 .sig：附带/引用签名文件发送：签名导入 [附件序号]\n"+
-		"5) 管理：签名密钥列表 / 签名公钥 <密钥编号> / 签名密钥删除 <密钥编号> / 签名详情 <签名编号>\n"+
-		"6) 多附件：检测到多个附件时机器人会列出清单，请按提示在指令最后加序号（如：文件签名 %s 2）。\n"+
-		"7) 后台处理：签名任务先下载到 data/esign/tmp 临时缓存，再在后台执行；完成或失败都会删除临时文件并返回结果。\n"+
-		"限制：单个文件/图片 ≤ %d MiB（流式哈希模式可配置 NB_ESIGN_MAX_FILE_MB）；整文件模式默认 ≤ %d MiB（NB_ESIGN_WHOLE_FILE_MAX_MB，需要整文件载入内存）；\n"+
-		"      .sig 导入 ≤ %d MiB；并发默认 %d（NB_ESIGN_CONCURRENCY），下载总超时 %s（NB_ESIGN_DOWNLOAD_TIMEOUT）；语音/视频暂不参与签名。",
-		"Kxxxxxxxxxxxx", maxFileBytes>>20, wholeFileMaxBytes>>20, MaxSignatureFileBytes>>20, cap(jobSlots), downloadTimeout)
+		"   多附件会列出清单，请按提示加附件序号。\n"+
+		"4) 文件验签：附带/引用文件发送：文件验签 <签名编号> [附件序号]\n"+
+		"5) 导入外部 .sig：附带/引用文件发送：签名导入 [附件序号]\n"+
+		"6) 管理：签名密钥列表 / 签名公钥 <密钥编号> / 签名密钥删除 <密钥编号> / 签名详情 <签名编号>\n"+
+		"限制：单个文件/图片 ≤ %d MiB（流式哈希，NB_ESIGN_MAX_FILE_MB）；整文件 ≤ %d MiB（NB_ESIGN_WHOLE_FILE_MAX_MB）；\n"+
+		"      .sig 导入 ≤ %d MiB；并发 %d（NB_ESIGN_CONCURRENCY）；下载超时 %s（NB_ESIGN_DOWNLOAD_TIMEOUT）；语音/视频暂不处理。\n"+
+		"签名任务先下载到 data/esign/tmp 临时缓存，后台处理完毕后自动删除临时文件。",
+		maxFileBytes>>20, wholeFileMaxBytes>>20, MaxSignatureFileBytes>>20, cap(jobSlots), downloadTimeout)
 }
 
 func algorithmText() string {
@@ -310,11 +354,212 @@ func algorithmText() string {
 		}
 		fmt.Fprintf(&b, "- %s（%s）：%s\n", a.ID, a.Display, a.Note)
 	}
-	b.WriteString("\n说明：后量子算法来自 Cloudflare CIRCL（ML-DSA 为 NIST FIPS 204，SLH-DSA 为 NIST FIPS 205）。\n")
-	b.WriteString("hash 模式：签名「算法 ID + 文件 SHA-256 + 文件大小」规范化摘要；\n")
-	b.WriteString("file 模式：直接把整个文件字节作为签名消息（RSA/ECDSA 内部仍按标准哈希）。")
+	b.WriteString("\n说明：后量子算法来自 Cloudflare CIRCL 与 gosuda/pqc（ML-DSA 为 NIST FIPS 204，SLH-DSA 为 NIST FIPS 205）。\n")
+	b.WriteString("hash 模式：签名「v2 元数据清单」；file 模式：整文件 raw pure 签名 + 元数据清单签名。\n")
+	b.WriteString("prehash=标准：ML-DSA 使用 HashML-DSA、SLH-DSA 使用 HashSLH-DSA、Ed25519 使用 Ed25519ph；RSA-PSS/ECDSA 使用所选 SHA-256/384/512 标准哈希签名。\n")
 	return b.String()
 }
+
+// ---------- 设置、信任与重放 ----------
+
+func canChangeScopeSettings(ctx *zero.Ctx) bool {
+	if ctx.Event.GroupID == 0 {
+		return true
+	}
+	return zero.SuperUserPermission(ctx) || zero.AdminPermission(ctx)
+}
+
+func settingsSummary(scope int64, cfg core.ScopeSettings) string {
+	return fmt.Sprintf("当前签名设置（作用域 %d）：\n- 摘要算法：%s（%s）\n- Prehash 模式：%s（%s）\n- 密钥信任策略：%s\n- 重放保护：%s\n- 签名有效期：%d 秒（%s）\n",
+		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, prehashDisplay(cfg.Prehash), cfg.Prehash, trustDisplay(cfg.KeyTrust), replayDisplay(cfg.Replay), cfg.TTLSeconds, (time.Duration(cfg.TTLSeconds) * time.Second).String())
+}
+
+func handleSettings(ctx *zero.Ctx, rest string) {
+	st := getStore()
+	scope := scopeIDForCtx(ctx)
+	uid := ctx.Event.UserID
+	fields := strings.Fields(rest)
+	if len(fields) == 0 || fields[0] == "查看" {
+		cfg, err := st.GetSettings(scope)
+		if err != nil {
+			replyError(ctx, "读取设置失败：%v", err)
+			return
+		}
+		var b strings.Builder
+		b.WriteString(settingsSummary(scope, cfg))
+		b.WriteString("\n可调整选项：\n" +
+			"- 签名设置 哈希算法 SHA-256|SHA-384|SHA-512\n" +
+			"- 签名设置 prehash 兼容|标准\n" +
+			"- 签名设置 密钥信任 严格|首次信任|宽松\n" +
+			"- 签名设置 重放保护 开启|关闭\n" +
+			"- 签名设置 有效期 24h\n")
+		if ctx.Event.GroupID != 0 {
+			b.WriteString("（以上修改需要群管理员或超管；私聊中本人即可修改）\n")
+		}
+		if list, err := st.ListTrusted(uid); err == nil {
+			fmt.Fprintf(&b, "\n你的个人信任公钥：%d 个\n", len(list))
+			for i, t := range list {
+				if i >= 10 {
+					fmt.Fprintf(&b, "…其余 %d 个请发送「签名设置 信任列表」查看\n", len(list)-10)
+					break
+				}
+				fmt.Fprintf(&b, "- 指纹 %s 密钥 %s 算法 %s\n", t.Fingerprint, orNone(t.KeyID), orNone(t.Algorithm))
+			}
+		}
+		reply(ctx, strings.TrimRight(b.String(), "\n"))
+		return
+	}
+	sub := strings.ToLower(fields[0])
+	switch fields[0] {
+	case "信任指纹":
+		if len(fields) < 2 {
+			reply(ctx, "用法：签名设置 信任指纹 <16位公钥指纹> [密钥编号]")
+			return
+		}
+		fp := core.NormalizeFingerprint(fields[1])
+		keyID, alg := "", ""
+		if len(fields) >= 3 {
+			keyID = core.NormalizeKeyID(fields[2])
+		}
+		if err := st.TrustKey(uid, fp, keyID, alg); err != nil {
+			replyError(ctx, "信任失败：%v", err)
+			return
+		}
+		reply(ctx, fmt.Sprintf("已信任公钥指纹：%s\n密钥编号：%s\n仅加入你个人的信任列表；验签时会优先结合指纹确认身份。", fp, orNone(keyID)))
+		return
+	case "信任密钥":
+		if len(fields) < 2 {
+			reply(ctx, "用法：签名设置 信任密钥 <密钥编号>")
+			return
+		}
+		kid := core.NormalizeKeyID(fields[1])
+		rec, ok, err := st.GetKey(kid)
+		if err != nil {
+			replyError(ctx, "读取密钥失败：%v", err)
+			return
+		}
+		if !ok {
+			replyError(ctx, "找不到本地密钥 %s。如果是外部签名，请先导入 .sig 后把回复中的公钥指纹发给「签名设置 信任指纹」。", kid)
+			return
+		}
+		pub, _ := base64.StdEncoding.DecodeString(rec.PublicKey)
+		fp := core.Fingerprint(pub)
+		if err := st.TrustKey(uid, fp, rec.KeyID, rec.Algorithm); err != nil {
+			replyError(ctx, "信任失败：%v", err)
+			return
+		}
+		reply(ctx, fmt.Sprintf("已信任本地密钥 %s\n算法：%s\n公钥指纹：%s", rec.KeyID, rec.Algorithm, fp))
+		return
+	case "取消信任":
+		if len(fields) < 2 {
+			reply(ctx, "用法：签名设置 取消信任 <公钥指纹|密钥编号>")
+			return
+		}
+		if err := st.UntrustKey(uid, fields[1]); err != nil {
+			replyError(ctx, "取消信任失败：%v", err)
+			return
+		}
+		reply(ctx, fmt.Sprintf("已从你的个人信任列表移除：%s", strings.ToUpper(fields[1])))
+		return
+	case "信任列表":
+		list, err := st.ListTrusted(uid)
+		if err != nil {
+			replyError(ctx, "读取信任列表失败：%v", err)
+			return
+		}
+		if len(list) == 0 {
+			reply(ctx, "你的个人信任列表为空。自己生成的密钥会自动信任；外部密钥请发送「签名设置 信任指纹 <指纹> [密钥编号]」。")
+			return
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "你的个人信任公钥（%d 个）：\n", len(list))
+		for i, t := range list {
+			fmt.Fprintf(&b, "%d. 指纹：%s\n   密钥编号：%s\n   算法：%s\n   添加时间：%s\n", i+1, t.Fingerprint, orNone(t.KeyID), orNone(t.Algorithm), fmtUnix(t.AddedAt))
+		}
+		reply(ctx, strings.TrimRight(b.String(), "\n"))
+		return
+	}
+
+	// 作用域安全设置：群聊需管理员/超管，私聊本人可改。
+	if !canChangeScopeSettings(ctx) {
+		replyError(ctx, "只有群管理员或超级用户可以修改签名设置（个人信任列表操作不受此限制）。")
+		return
+	}
+	cfg, err := st.GetSettings(scope)
+	if err != nil {
+		replyError(ctx, "读取设置失败：%v", err)
+		return
+	}
+	needArg := func(n int) bool {
+		if len(fields) < n {
+			reply(ctx, "参数不足。发送「签名设置」查看全部选项和示例。")
+			return false
+		}
+		return true
+	}
+	switch sub {
+	case "哈希算法", "hash":
+		if !needArg(2) {
+			return
+		}
+		h, herr := core.NormalizeHashAlg(fields[1])
+		if herr != nil {
+			replyError(ctx, "%v", herr)
+			return
+		}
+		cfg.HashAlg = h
+	case "prehash":
+		if !needArg(2) {
+			return
+		}
+		p, perr := core.NormalizePrehash(fields[1])
+		if perr != nil {
+			replyError(ctx, "%v", perr)
+			return
+		}
+		cfg.Prehash = p
+	case "密钥信任", "信任策略", "keytrust":
+		if !needArg(2) {
+			return
+		}
+		t, terr := core.NormalizeKeyTrust(fields[1])
+		if terr != nil {
+			replyError(ctx, "%v", terr)
+			return
+		}
+		cfg.KeyTrust = t
+	case "重放保护", "replay":
+		if !needArg(2) {
+			return
+		}
+		r, rerr := core.NormalizeReplay(fields[1])
+		if rerr != nil {
+			replyError(ctx, "%v", rerr)
+			return
+		}
+		cfg.Replay = r
+	case "有效期", "ttl":
+		if !needArg(2) {
+			return
+		}
+		d, derr := time.ParseDuration(fields[1])
+		if derr != nil || d < time.Minute || d > time.Duration(core.MaxTTLSeconds)*time.Second {
+			replyError(ctx, "有效期格式或范围非法（例如 24h / 30m；范围 1 分钟 ~ %d 天）", core.MaxTTLSeconds/86400)
+			return
+		}
+		cfg.TTLSeconds = int64(d / time.Second)
+	default:
+		reply(ctx, "无法识别的设置项。发送「签名设置」查看全部选项和示例。")
+		return
+	}
+	if err := st.SaveSettings(scope, cfg); err != nil {
+		replyError(ctx, "保存设置失败：%v", err)
+		return
+	}
+	reply(ctx, "签名设置已更新。\n"+settingsSummary(scope, cfg))
+}
+
+// ---------- 密钥管理 ----------
 
 func handleGenerateKey(ctx *zero.Ctx, rest string) {
 	fields := strings.Fields(rest)
@@ -349,7 +594,7 @@ func handleGenerateKey(ctx *zero.Ctx, rest string) {
 		replyError(ctx, "编码公钥文件失败：%v", err)
 		return
 	}
-	reply(ctx, fmt.Sprintf("签名密钥已生成\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n\n私钥仅保存在机器人私有目录，不会发送到聊天中；请保留密钥编号用于签名。\n公钥文件见下方附件（%s.pub）。",
+	reply(ctx, fmt.Sprintf("签名密钥已生成\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n\n私钥仅保存在机器人私有目录，不会发送到聊天中；公钥已自动加入你的个人信任列表。\n公钥文件见下方附件（%s.pub）。",
 		rec.KeyID, alg.Display, alg.ID, orNone(rec.Label), pubFile.Fingerprint, rec.KeyID))
 	sendFile(ctx, rec.KeyID+".pub", append(data, '\n'))
 }
@@ -374,7 +619,7 @@ func handleListKeys(ctx *zero.Ctx) {
 		}
 		pub, _ := base64.StdEncoding.DecodeString(k.PublicKey)
 		fmt.Fprintf(&b, "%d. %s\n   算法：%s（%s）\n   标签：%s\n   公钥指纹：%s\n   创建时间：%s\n",
-			i+1, k.KeyID, algName, k.Algorithm, orNone(k.Label), core.Fingerprint(pub), time.Unix(k.CreatedAt, 0).Format("2006-01-02 15:04:05"))
+			i+1, k.KeyID, algName, k.Algorithm, orNone(k.Label), core.Fingerprint(pub), fmtUnix(k.CreatedAt))
 	}
 	b.WriteString("\n签名：附带/引用文件或图片发送「文件签名 <密钥编号>」；查看公钥：签名公钥 <密钥编号>。")
 	reply(ctx, b.String())
@@ -407,8 +652,8 @@ func handlePublicKey(ctx *zero.Ctx, rest string) {
 	if alg != nil {
 		name = alg.Display
 	}
-	reply(ctx, fmt.Sprintf("公钥导出\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n\n公钥文件见下方附件；公钥可公开分享，私钥不会随公钥导出。",
-		rec.KeyID, name, rec.Algorithm, orNone(rec.Label), pubFile.Fingerprint))
+	reply(ctx, fmt.Sprintf("公钥导出\n密钥编号：%s\n算法：%s（%s）\n标签：%s\n公钥指纹：%s\n\n公钥文件见下方附件；公钥可公开分享，私钥不会随公钥导出。\n别人信任该公钥：签名设置 信任指纹 %s %s",
+		rec.KeyID, name, rec.Algorithm, orNone(rec.Label), pubFile.Fingerprint, pubFile.Fingerprint, rec.KeyID))
 	sendFile(ctx, rec.KeyID+".pub", append(data, '\n'))
 }
 
@@ -439,7 +684,7 @@ func handleDeleteKey(ctx *zero.Ctx, rest string) {
 	reply(ctx, fmt.Sprintf("已删除签名密钥 %s。\n注意：之前已经生成的 .sig 签名文件内含公钥，仍然可以继续验签；但该密钥不能再用于新签名。", id))
 }
 
-// ---------- 签名参数解析与多附件选择 ----------
+// ---------- 附件选择 ----------
 
 type signOptions struct {
 	keyID   string
@@ -543,7 +788,6 @@ func attachmentListText(atts []nb.Attachment) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// chooseAttachment 按序号选附件；多附件未指定序号或序号越界时返回提示文本。
 func chooseAttachment(ctx *zero.Ctx, index int, hasIndex bool, hint string) (nb.Attachment, string, error) {
 	atts, err := collectAttachments(ctx)
 	if err != nil {
@@ -571,6 +815,14 @@ func checkContentAttachment(a nb.Attachment) error {
 	return nil
 }
 
+func normalizeAttachmentMediaType(a nb.Attachment) string {
+	mt := core.NormalizeMediaType(a.ContentType)
+	if mt == "" {
+		return "application/octet-stream"
+	}
+	return mt
+}
+
 func limitForMode(mode string) int64 {
 	if mode == core.ModeFile && wholeFileMaxBytes > 0 && wholeFileMaxBytes < maxFileBytes {
 		return wholeFileMaxBytes
@@ -578,7 +830,14 @@ func limitForMode(mode string) int64 {
 	return maxFileBytes
 }
 
-// ---------- 签名（后台任务 + 临时缓存） ----------
+// ---------- 签名 ----------
+
+type signJob struct {
+	mode      string
+	hashAlg   string
+	prehash   string
+	ttlSecond int64
+}
 
 func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 	uid := ctx.Event.UserID
@@ -647,35 +906,52 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 		replyError(ctx, "%s文件过大：%d 字节（当前模式上限 %d MiB）。", modeDisplay(opts.mode), att.Size, limit>>20)
 		return
 	}
+	cfg, err := getStore().GetSettings(scopeIDForCtx(ctx))
+	if err != nil {
+		replyError(ctx, "读取签名设置失败：%v", err)
+		return
+	}
 	fileName := cleanFileName(att.Filename)
+	mediaType := normalizeAttachmentMediaType(att)
 	mode := opts.mode
+	job := signJob{mode: mode, hashAlg: cfg.HashAlg, prehash: cfg.Prehash, ttlSecond: cfg.TTLSeconds}
 	alg, _ := core.Lookup(rec.Algorithm)
 	algName := rec.Algorithm
 	if alg != nil {
 		algName = alg.Display
 	}
-	reply(ctx, fmt.Sprintf("已受理签名任务\n任务模式：%s\n算法：%s（%s）\n密钥编号：%s\n文件：%s\n\n正在下载到临时缓存并在后台签名，完成后会返回签名结果和 .sig 附件，并自动删除临时文件。",
-		modeDisplay(mode), algName, rec.Algorithm, rec.KeyID, fileName))
+	reply(ctx, fmt.Sprintf("已受理签名任务\n任务模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n文件：%s（%s）\n\n正在下载到临时缓存并在后台签名，完成后返回签名结果和 .sig 附件，并自动删除临时文件。",
+		modeDisplay(mode), hashDisplay(job.hashAlg), prehashDisplay(job.prehash), algName, rec.Algorithm, rec.KeyID, fileName, mediaType))
 	started = true
 	recCopy := *rec
 	go func() {
 		defer release()
-		runSignJob(ctx, uid, &recCopy, mode, att, fileName)
+		runSignJob(ctx, uid, &recCopy, job, att, fileName, mediaType)
 	}()
 }
 
-func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, mode string, att nb.Attachment, fileName string) {
-	limit := limitForMode(mode)
-	tmpPath, hash, size, err := downloadToTemp(att, limit)
+func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att nb.Attachment, fileName, mediaType string) {
+	limit := limitForMode(job.mode)
+	tmpPath, digest, size, err := downloadToTemp(att, limit, job.hashAlg)
 	if err != nil {
 		replyError(ctx, "后台签名失败：下载文件/图片失败：%v", err)
 		return
 	}
-	defer os.Remove(tmpPath) // 无论成功失败都清理临时缓存
+	defer os.Remove(tmpPath)
 
+	now := time.Now().Unix()
+	nonce, err := core.RandomNonce()
+	if err != nil {
+		replyError(ctx, "后台签名失败：生成 nonce 失败：%v", err)
+		return
+	}
+	params := core.SignParams{
+		Key: rec, Mode: job.mode, Prehash: job.prehash, HashAlg: job.hashAlg,
+		FileName: fileName, ContentType: mediaType, FileSize: size, Digest: digest,
+		IssuedAt: now, ExpiresAt: now + job.ttlSecond, Nonce: nonce,
+	}
 	var env *core.Envelope
-	if mode == core.ModeFile {
-		// 整文件模式需要把完整文件交给签名算法；限制整文件并发避免内存峰值叠加。
+	if job.mode == core.ModeFile {
 		wholeFileSem <- struct{}{}
 		func() {
 			defer func() { <-wholeFileSem }()
@@ -684,21 +960,20 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, mode string, att 
 				err = rerr
 				return
 			}
-			env, err = core.SignWholeFile(rec, fileName, data)
+			params.Data = data
+			env, err = core.SignArtifact(params)
 		}()
 		if err != nil {
 			replyError(ctx, "后台签名失败：%v", err)
 			return
 		}
 	} else {
-		env, err = core.SignDigest(rec, fileName, hash, size)
+		env, err = core.SignArtifact(params)
 		if err != nil {
 			replyError(ctx, "后台签名失败：%v", err)
 			return
 		}
 	}
-	_ = hash
-	_ = size
 	sigRec, err := getStore().SaveEnvelope(uid, env)
 	if err != nil {
 		replyError(ctx, "保存签名失败：%v", err)
@@ -714,9 +989,8 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, mode string, att 
 	if alg != nil {
 		algName = alg.Display
 	}
-	pub, _ := base64.StdEncoding.DecodeString(env.PublicKey)
-	reply(ctx, fmt.Sprintf("签名成功\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s\n大小：%d 字节\nSHA-256：%s\n\n临时缓存已删除；签名文件见下方附件（%s）。\n验签：附带/引用原文件或图片发送「文件验签 %s」；别人收到的 .sig 可先「签名导入」。",
-		sigRec.SigID, modeDisplay(env.EffectiveMode()), algName, env.Algorithm, env.KeyID, core.Fingerprint(pub), fileName, env.FileSize, env.SHA256, sigFileDisplayName(fileName), sigRec.SigID))
+	reply(ctx, fmt.Sprintf("签名成功\n签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n\n已签入元数据清单（文件名/媒体类型/大小/摘要/算法/指纹/时间/nonce）；临时缓存已删除。\n签名文件见下方附件（%s）。\n验签：附带/引用原文件或图片发送「文件验签 %s」。",
+		sigRec.SigID, modeDisplay(env.EffectiveMode()), hashDisplay(env.HashAlg), prehashDisplay(env.Prehash), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, env.Digest, fmtUnix(env.IssuedAt), fmtUnix(env.ExpiresAt), env.Nonce, sigFileDisplayName(fileName), sigRec.SigID))
 	sendFile(ctx, sigFileDisplayName(fileName), sigData)
 }
 
@@ -768,12 +1042,22 @@ func handleImport(ctx *zero.Ctx, rest string) {
 	if alg != nil {
 		algName = alg.Display
 	}
-	pub, _ := base64.StdEncoding.DecodeString(rec.PublicKey)
-	reply(ctx, fmt.Sprintf("签名导入成功\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s\n大小：%d 字节\nSHA-256：%s\n\n下一步：在消息中附带或引用要校验的文件/图片，发送「文件验签 %s」。",
-		rec.SigID, modeDisplay(rec.Envelope.EffectiveMode()), algName, rec.Algorithm, rec.KeyID, core.Fingerprint(pub), orNone(rec.FileName), rec.FileSize, rec.SHA256, rec.SigID))
+	legacyNote := ""
+	if rec.Envelope.Format == core.LegacyEnvelopeFormat {
+		legacyNote = "\n注意：这是旧版 v1 信封，不含 v2 元数据/时间/nonce，无法做时间与重放保护。"
+	}
+	reply(ctx, fmt.Sprintf("签名导入成功\n签名编号：%s\n格式：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s%s\n\n下一步：在消息中附带或引用要校验的文件/图片，发送「文件验签 %s」。外部公钥默认未信任，验签前请确认指纹并发送「签名设置 信任指纹 %s %s」。",
+		rec.SigID, rec.Envelope.Format, modeDisplay(rec.Envelope.EffectiveMode()), hashDisplay(rec.Envelope.EffectiveHashAlg()), prehashDisplay(rec.Envelope.EffectivePrehash()), algName, rec.Algorithm, rec.KeyID, rec.Envelope.KeyFingerprint, orNone(rec.FileName), orNone(rec.Envelope.ContentType), rec.FileSize, rec.Envelope.ContentDigest(), fmtUnix(rec.Envelope.IssuedAt), fmtUnix(rec.Envelope.ExpiresAt), orNone(rec.Envelope.Nonce), legacyNote, rec.SigID, rec.Envelope.KeyFingerprint, rec.KeyID))
 }
 
-// ---------- 验签（后台任务 + 临时缓存） ----------
+// ---------- 验签 ----------
+
+type verifyJob struct {
+	scopeID    int64
+	cfg        core.ScopeSettings
+	actualName string
+	mediaType  string
+}
 
 func handleVerify(ctx *zero.Ctx, rest string) {
 	fields := strings.Fields(rest)
@@ -834,28 +1118,37 @@ func handleVerify(ctx *zero.Ctx, rest string) {
 		replyError(ctx, "文件过大：%d 字节（%s 模式上限 %d MiB）。", att.Size, modeDisplay(mode), limit>>20)
 		return
 	}
+	cfg, err := getStore().GetSettings(scopeIDForCtx(ctx))
+	if err != nil {
+		replyError(ctx, "读取签名设置失败：%v", err)
+		return
+	}
 	fileName := cleanFileName(att.Filename)
-	reply(ctx, fmt.Sprintf("已受理验签任务\n签名编号：%s\n签名模式：%s\n签名算法：%s\n本次文件：%s\n\n正在下载到临时缓存并在后台校验，完成后返回结果并自动删除临时文件。",
-		rec.SigID, modeDisplay(mode), rec.Algorithm, fileName))
+	mediaType := normalizeAttachmentMediaType(att)
+	reply(ctx, fmt.Sprintf("已受理验签任务\n签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n签名算法：%s\n本次文件：%s（%s）\n\n正在下载到临时缓存并在后台按元数据/信任/时间/重放策略校验，完成后返回结果并自动删除临时文件。",
+		rec.SigID, modeDisplay(mode), hashDisplay(rec.Envelope.EffectiveHashAlg()), prehashDisplay(rec.Envelope.EffectivePrehash()), rec.Algorithm, fileName, mediaType))
 	started = true
 	recCopy := *rec
+	job := verifyJob{scopeID: scopeIDForCtx(ctx), cfg: cfg, actualName: fileName, mediaType: mediaType}
 	go func() {
 		defer release()
-		runVerifyJob(ctx, &recCopy, att, fileName)
+		runVerifyJob(ctx, uid, &recCopy, att, job)
 	}()
 }
 
-func runVerifyJob(ctx *zero.Ctx, rec *core.SignatureRecord, att nb.Attachment, actualName string) {
-	mode := rec.Envelope.EffectiveMode()
+func runVerifyJob(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, att nb.Attachment, job verifyJob) {
+	env := &rec.Envelope
+	mode := env.EffectiveMode()
+	hashAlg := env.EffectiveHashAlg()
 	limit := limitForMode(mode)
-	tmpPath, actualHash, actualSize, err := downloadToTemp(att, limit)
+	tmpPath, actualHash, actualSize, err := downloadToTemp(att, limit, hashAlg)
 	if err != nil {
 		replyError(ctx, "后台验签失败：下载文件/图片失败：%v", err)
 		return
 	}
-	defer os.Remove(tmpPath) // 无论成功失败都清理临时缓存
+	defer os.Remove(tmpPath)
 
-	var verified, contentMatch bool
+	var res core.VerifyFlags
 	if mode == core.ModeFile {
 		wholeFileSem <- struct{}{}
 		func() {
@@ -865,37 +1158,122 @@ func runVerifyJob(ctx *zero.Ctx, rec *core.SignatureRecord, att nb.Attachment, a
 				err = rerr
 				return
 			}
-			verified, contentMatch, err = core.VerifyWholeFile(&rec.Envelope, data, actualHash, actualSize)
+			res, err = core.VerifyArtifact(env, data, actualHash, actualSize, job.actualName, job.mediaType)
 		}()
 		if err != nil {
 			replyError(ctx, "验签出错：%v", err)
 			return
 		}
 	} else {
-		verified, contentMatch, err = core.VerifyHash(&rec.Envelope, actualHash, actualSize)
+		res, err = core.VerifyArtifact(env, nil, actualHash, actualSize, job.actualName, job.mediaType)
 		if err != nil {
 			replyError(ctx, "验签出错：%v", err)
 			return
 		}
 	}
-	alg, _ := core.Lookup(rec.Algorithm)
-	algName := rec.Algorithm
+	pub, _ := base64.StdEncoding.DecodeString(env.PublicKey)
+	fp := core.Fingerprint(pub)
+	alg, _ := core.Lookup(env.Algorithm)
+	algName := env.Algorithm
 	if alg != nil {
 		algName = alg.Display
 	}
-	pub, _ := base64.StdEncoding.DecodeString(rec.PublicKey)
-	if !contentMatch {
-		reply(ctx, fmt.Sprintf("验签失败：文件/图片内容与签名不一致。\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%d 字节）\n签名时 SHA-256：%s\n本次上传：%s（%d 字节）\n本次 SHA-256：%s\n\n请确认上传的是与签名时完全相同的文件或图片。临时缓存已删除。",
-			rec.SigID, modeDisplay(mode), algName, rec.Algorithm, rec.KeyID, core.Fingerprint(pub), orNone(rec.FileName), rec.FileSize, rec.SHA256, actualName, actualSize, actualHash))
+	common := fmt.Sprintf("签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s",
+		rec.SigID, modeDisplay(mode), hashDisplay(hashAlg), prehashDisplay(env.EffectivePrehash()), algName, env.Algorithm, env.KeyID, fp)
+
+	if !res.ContentMatch {
+		reply(ctx, fmt.Sprintf("验签失败：文件/图片内容与签名不一致。\n%s\n原文件：%s（%d 字节）\n签名时内容摘要：%s\n本次上传：%s（%d 字节）\n本次内容摘要：%s\n\n请确认上传的是与签名时完全相同的文件或图片。临时缓存已删除。",
+			common, orNone(env.FileName), env.FileSize, env.ContentDigest(), job.actualName, actualSize, actualHash))
 		return
 	}
-	if !verified {
-		reply(ctx, fmt.Sprintf("验签失败：文件摘要一致，但密码学签名无效（签名文件可能被篡改）。\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n文件：%s\n大小：%d 字节\nSHA-256：%s\n临时缓存已删除。",
-			rec.SigID, modeDisplay(mode), algName, rec.Algorithm, rec.KeyID, core.Fingerprint(pub), actualName, actualSize, actualHash))
+	if !res.MetadataMatch {
+		reply(ctx, fmt.Sprintf("验签失败：文件元数据（文件名/媒体类型）与签入的元数据不一致。\n%s\n签名时元数据：文件名=%s，媒体类型=%s\n本次上传：文件名=%s，媒体类型=%s\n\n内容摘要相同，但元数据不在签名保护范围内则拒绝通过。临时缓存已删除。",
+			common, orNone(env.FileName), orNone(env.ContentType), job.actualName, job.mediaType))
 		return
 	}
-	reply(ctx, fmt.Sprintf("验签通过 ✅\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s\n本次文件：%s\n大小：%d 字节\nSHA-256：%s\n\n说明：以上签名由随签名信封携带的公钥验证通过；请结合公钥指纹确认签名者身份。临时缓存已删除。",
-		rec.SigID, modeDisplay(mode), algName, rec.Algorithm, rec.KeyID, core.Fingerprint(pub), orNone(rec.FileName), actualName, actualSize, actualHash))
+	if !res.CryptoValid {
+		reply(ctx, fmt.Sprintf("验签失败：密码学签名无效（签名文件或元数据可能被篡改）。\n%s\n文件：%s（%s，%d 字节）\n内容摘要：%s\n临时缓存已删除。", common, job.actualName, job.mediaType, actualSize, actualHash))
+		return
+	}
+
+	// v2 时间与重放校验；旧版 v1 仅兼容验签，明确提示无法防重放/过期。
+	now := time.Now().Unix()
+	tofuAdded := false
+	// 密钥信任策略（按验签用户个人信任列表 + 当前作用域策略）；旧版 v1 也必须过信任闸门。
+	trusted, conflict, terr := getStore().IsTrusted(uid, fp, env.KeyID)
+	if terr != nil {
+		replyError(ctx, "读取信任列表失败：%v", terr)
+		return
+	}
+	if conflict {
+		reply(ctx, fmt.Sprintf("验签失败：密钥信任冲突——密钥编号 %s 与已信任的公钥指纹不一致，疑似密钥替换。\n%s\n本次指纹：%s\n请发送「签名设置 信任列表」检查，并重新确认公钥来源。临时缓存已删除。", env.KeyID, common, fp))
+		return
+	}
+	if !trusted {
+		switch job.cfg.KeyTrust {
+		case core.KeyTrustStrict:
+			reply(ctx, fmt.Sprintf("验签失败：签名公钥尚未被信任（严格策略）。\n%s\n\n你（验签人）可先通过其他可信渠道核对公钥指纹，然后发送：\n签名设置 信任指纹 %s %s\n再重新验签。临时缓存已删除。", common, fp, env.KeyID))
+			return
+		case core.KeyTrustTOFU:
+			tofuAdded = true
+		case core.KeyTrustOff:
+			// 宽松策略：跳过信任检查
+		}
+	}
+	if !res.Legacy {
+		if env.IssuedAt > 0 && now+clockSkewSeconds < env.IssuedAt {
+			reply(ctx, fmt.Sprintf("验签失败：签名尚未生效（签发时间晚于当前时间）。\n%s\n签发时间：%s\n当前时间：%s\n临时缓存已删除。", common, fmtUnix(env.IssuedAt), fmtUnix(now)))
+			return
+		}
+		if env.ExpiresAt <= 0 || now-clockSkewSeconds > env.ExpiresAt {
+			reply(ctx, fmt.Sprintf("验签失败：签名已过期。\n%s\n签发时间：%s\n过期时间：%s\n当前时间：%s\n请重新签名后再验签。临时缓存已删除。", common, fmtUnix(env.IssuedAt), fmtUnix(env.ExpiresAt), fmtUnix(now)))
+			return
+		}
+		if job.cfg.Replay == core.ReplayStrict {
+			used, uerr := getStore().IsSignatureUsed(job.scopeID, rec.SigID)
+			if uerr != nil {
+				replyError(ctx, "读取重放记录失败：%v", uerr)
+				return
+			}
+			if used {
+				reply(ctx, fmt.Sprintf("验签失败：签名已被使用过（重放保护）。\n%s\n该签名在当前作用域已经成功验证过一次；如确需重复验签，管理员可发送「签名设置 重放保护 关闭」。临时缓存已删除。", common))
+				return
+			}
+		}
+	}
+
+	legacyNote := ""
+	if res.Legacy {
+		legacyNote = "\n注意：这是旧版 v1 信封，不含元数据/时间/nonce；本次仅做内容与签名校验，无法防过期/重放。"
+	}
+	if tofuAdded {
+		if terr := getStore().TrustKey(uid, fp, env.KeyID, env.Algorithm); terr != nil {
+			replyError(ctx, "首次信任记录失败：%v", terr)
+			return
+		}
+	}
+	replayNote := ""
+	if !res.Legacy && job.cfg.Replay == core.ReplayStrict {
+		already, merr := getStore().MarkSignatureUsed(job.scopeID, rec.SigID, env.ExpiresAt, now)
+		if merr != nil {
+			replyError(ctx, "记录签名使用状态失败：%v", merr)
+			return
+		}
+		if already {
+			reply(ctx, fmt.Sprintf("验签失败：签名已被使用过（重放保护）。\n%s\n临时缓存已删除。", common))
+			return
+		}
+		replayNote = "\n重放保护：本次验签成功已记录，该签名在当前作用域不能再次通过。"
+	}
+	trustNote := ""
+	if trustDesc := trustDisplay(job.cfg.KeyTrust); trustDesc != "" {
+		trustNote = fmt.Sprintf("\n密钥信任策略：%s", trustDesc)
+		if tofuAdded {
+			trustNote += "（首次使用，已自动记录该公钥指纹）"
+		}
+	}
+	reply(ctx, fmt.Sprintf("验签通过 ✅\n%s\n原文件：%s（%s）\n本次文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n%s%s%s\n\n说明：签名已同时验证元数据、内容摘要与密码学签名；请结合公钥指纹确认签名者身份。临时缓存已删除。",
+		common, orNone(env.FileName), orNone(env.ContentType), job.actualName, job.mediaType, actualSize, actualHash, fmtUnix(env.IssuedAt), fmtUnix(env.ExpiresAt), orNone(env.Nonce), trustNote, replayNote, legacyNote))
 }
 
 func handleDetail(ctx *zero.Ctx, rest string) {
@@ -914,15 +1292,20 @@ func handleDetail(ctx *zero.Ctx, rest string) {
 		replyError(ctx, "找不到签名编号 %s。", sigID)
 		return
 	}
-	alg, _ := core.Lookup(rec.Algorithm)
-	algName := rec.Algorithm
+	env := &rec.Envelope
+	alg, _ := core.Lookup(env.Algorithm)
+	algName := env.Algorithm
 	if alg != nil {
 		algName = alg.Display
 	}
-	pub, _ := base64.StdEncoding.DecodeString(rec.PublicKey)
-	sig, _ := base64.StdEncoding.DecodeString(rec.Signature)
-	reply(ctx, fmt.Sprintf("签名详情\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s\n大小：%d 字节\nSHA-256：%s\n签名长度：%d 字节\n公钥长度：%d 字节\n创建时间：%s",
-		rec.SigID, modeDisplay(rec.Envelope.EffectiveMode()), algName, rec.Algorithm, rec.KeyID, core.Fingerprint(pub), orNone(rec.FileName), rec.FileSize, rec.SHA256, len(sig), len(pub), time.Unix(rec.CreatedAt, 0).Format("2006-01-02 15:04:05")))
+	sig, _ := base64.StdEncoding.DecodeString(env.Signature)
+	pub, _ := base64.StdEncoding.DecodeString(env.PublicKey)
+	legacy := ""
+	if env.Format == core.LegacyEnvelopeFormat {
+		legacy = "\n注意：旧版 v1 信封（无元数据/时间/nonce 保护）"
+	}
+	reply(ctx, fmt.Sprintf("签名详情\n签名编号：%s\n格式：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n签名长度：%d 字节\n公钥长度：%d 字节\n创建时间：%s%s",
+		rec.SigID, env.Format, modeDisplay(env.EffectiveMode()), hashDisplay(env.EffectiveHashAlg()), prehashDisplay(env.EffectivePrehash()), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, orNone(env.FileName), orNone(env.ContentType), env.FileSize, env.ContentDigest(), fmtUnix(env.IssuedAt), fmtUnix(env.ExpiresAt), orNone(env.Nonce), len(sig), len(pub), fmtUnix(rec.CreatedAt), legacy))
 }
 
 // ---------- 下载、临时缓存与清理 ----------
@@ -969,14 +1352,17 @@ func downloadAttachmentLimit(a nb.Attachment, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// downloadToTemp 把附件流式下载到 data/esign/tmp 临时文件，同时计算 SHA-256 和大小。
-// 失败路径由内部负责删除半截临时文件；成功路径由调用方 defer os.Remove 清理。
-func downloadToTemp(a nb.Attachment, limit int64) (path, sha256Hex string, size int64, err error) {
+// downloadToTemp 将附件流式下载到临时缓存，同时用所选摘要算法计算内容摘要。
+func downloadToTemp(a nb.Attachment, limit int64, hashAlg string) (path, digestHex string, size int64, err error) {
 	if a.URL == "" {
 		return "", "", 0, errors.New("附件没有下载地址")
 	}
 	if int64(a.Size) > limit {
 		return "", "", 0, fmt.Errorf("文件过大：%d 字节（上限 %d 字节）", a.Size, limit)
+	}
+	h, err := core.NewHash(hashAlg)
+	if err != nil {
+		return "", "", 0, err
 	}
 	reqCtx, cancel := context.WithTimeout(context.Background(), downloadTimeout)
 	defer cancel()
@@ -1014,7 +1400,6 @@ func downloadToTemp(a nb.Attachment, limit int64) (path, sha256Hex string, size 
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	h := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, limit+1))
 	if copyErr != nil {
 		return "", "", 0, humanizeDownloadErr(copyErr, reqCtx)

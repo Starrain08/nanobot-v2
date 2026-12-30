@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,8 +34,11 @@ type KeyRecord struct {
 }
 
 type diskState struct {
-	Keys map[string]*KeyRecord       `json:"keys"`
-	Sigs map[string]*SignatureRecord `json:"signatures"`
+	Keys     map[string]*KeyRecord             `json:"keys"`
+	Sigs     map[string]*SignatureRecord       `json:"signatures"`
+	Settings map[string]*ScopeSettings         `json:"settings,omitempty"`
+	Trusted  map[string]map[string]*TrustedKey `json:"trusted_keys,omitempty"`
+	Used     map[string]int64                  `json:"used_signatures,omitempty"`
 }
 
 // Store 管理密钥与签名索引，线程安全，使用单个 JSON 文件原子落盘。
@@ -74,6 +78,12 @@ func (s *Store) ensureLoadedLocked() error {
 	}
 	if state.Sigs == nil {
 		state.Sigs = map[string]*SignatureRecord{}
+	}
+	if state.Trusted == nil {
+		state.Trusted = map[string]map[string]*TrustedKey{}
+	}
+	if state.Used == nil {
+		state.Used = map[string]int64{}
 	}
 	s.state = state
 	s.loaded = true
@@ -188,8 +198,24 @@ func (s *Store) CreateKey(ownerUID int64, alg *Algorithm, label string) (*KeyRec
 		CreatedAt:  time.Now().Unix(),
 	}
 	s.state.Keys[id] = rec
+	// 自己生成的密钥自动加入本人的信任列表（只影响该用户自己的验签）；外部密钥仍需显式信任。
+	owner := strconv.FormatInt(ownerUID, 10)
+	if s.state.Trusted == nil {
+		s.state.Trusted = map[string]map[string]*TrustedKey{}
+	}
+	if s.state.Trusted[owner] == nil {
+		s.state.Trusted[owner] = map[string]*TrustedKey{}
+	}
+	fp := Fingerprint(pub)
+	oldTrust, hadTrust := s.state.Trusted[owner][fp]
+	s.state.Trusted[owner][fp] = &TrustedKey{Fingerprint: fp, KeyID: id, Algorithm: alg.ID, AddedAt: rec.CreatedAt}
 	if err := s.saveLocked(); err != nil {
 		delete(s.state.Keys, id)
+		if hadTrust {
+			s.state.Trusted[owner][fp] = oldTrust
+		} else {
+			delete(s.state.Trusted[owner], fp)
+		}
 		return nil, err
 	}
 	return copyKey(rec), nil

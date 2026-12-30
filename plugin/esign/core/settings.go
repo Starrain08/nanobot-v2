@@ -1,0 +1,373 @@
+package core
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	KeyTrustStrict = "strict" // 必须显式信任公钥指纹
+	KeyTrustTOFU   = "tofu"   // 首次信任：首次验签通过后自动记录信任
+	KeyTrustOff    = "off"    // 宽松：不校验信任（不推荐）
+
+	ReplayStrict = "strict" // 一次性使用 + 有效期校验
+	ReplayOff    = "off"    // 只校验有效期，不记录已使用
+
+	DefaultTTLSeconds int64 = 86400 // 24 小时
+	MaxTTLSeconds     int64 = 30 * 24 * 3600
+)
+
+// ScopeSettings 是群聊/私聊作用域内的签名安全设置。
+type ScopeSettings struct {
+	HashAlg    string `json:"hash_alg,omitempty"`
+	Prehash    string `json:"prehash,omitempty"`
+	KeyTrust   string `json:"key_trust,omitempty"`
+	Replay     string `json:"replay,omitempty"`
+	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+}
+
+// DefaultScopeSettings 返回默认设置。
+func DefaultScopeSettings() ScopeSettings {
+	return ScopeSettings{
+		HashAlg:    HashSHA256,
+		Prehash:    PrehashLegacy,
+		KeyTrust:   KeyTrustStrict,
+		Replay:     ReplayStrict,
+		TTLSeconds: DefaultTTLSeconds,
+	}
+}
+
+// NormalizeKeyTrust 规范化密钥信任策略。
+func NormalizeKeyTrust(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "strict", "严格":
+		return KeyTrustStrict, nil
+	case "tofu", "首次信任", "首次":
+		return KeyTrustTOFU, nil
+	case "off", "宽松", "关闭", "不校验":
+		return KeyTrustOff, nil
+	default:
+		return "", fmt.Errorf("不支持的密钥信任策略 %q（可选：严格 / 首次信任 / 宽松）", s)
+	}
+}
+
+// NormalizeReplay 规范化重放保护策略。
+func NormalizeReplay(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "strict", "on", "开启", "严格":
+		return ReplayStrict, nil
+	case "off", "关闭", "宽松":
+		return ReplayOff, nil
+	default:
+		return "", fmt.Errorf("不支持的重放保护选项 %q（可选：开启 / 关闭）", s)
+	}
+}
+
+// Normalize 填充默认值并校验设置。
+func (s *ScopeSettings) Normalize() error {
+	def := DefaultScopeSettings()
+	h, err := NormalizeHashAlg(s.HashAlg)
+	if err != nil {
+		if strings.TrimSpace(s.HashAlg) == "" {
+			h = def.HashAlg
+		} else {
+			return err
+		}
+	}
+	pre, err := NormalizePrehash(s.Prehash)
+	if err != nil {
+		if strings.TrimSpace(s.Prehash) == "" {
+			pre = def.Prehash
+		} else {
+			return err
+		}
+	}
+	trust, err := NormalizeKeyTrust(s.KeyTrust)
+	if err != nil {
+		if strings.TrimSpace(s.KeyTrust) == "" {
+			trust = def.KeyTrust
+		} else {
+			return err
+		}
+	}
+	replay, err := NormalizeReplay(s.Replay)
+	if err != nil {
+		if strings.TrimSpace(s.Replay) == "" {
+			replay = def.Replay
+		} else {
+			return err
+		}
+	}
+	ttl := s.TTLSeconds
+	if ttl == 0 {
+		ttl = def.TTLSeconds
+	}
+	if ttl < 60 || ttl > MaxTTLSeconds {
+		return fmt.Errorf("有效期需要在 60 秒到 %d 天之间", MaxTTLSeconds/86400)
+	}
+	s.HashAlg, s.Prehash, s.KeyTrust, s.Replay, s.TTLSeconds = h, pre, trust, replay, ttl
+	return nil
+}
+
+// TrustedKey 是某用户显式信任的公钥绑定记录。
+type TrustedKey struct {
+	Fingerprint string `json:"fingerprint"`
+	KeyID       string `json:"key_id,omitempty"`
+	Algorithm   string `json:"algorithm,omitempty"`
+	AddedAt     int64  `json:"added_at"`
+}
+
+// GetSettings 返回指定作用域的设置（无记录或加载失败时返回错误；缺省字段自动补默认值）。
+func (s *Store) GetSettings(scopeID int64) (ScopeSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return ScopeSettings{}, err
+	}
+	def := DefaultScopeSettings()
+	key := strconv.FormatInt(scopeID, 10)
+	if stored := s.state.Settings[key]; stored != nil {
+		def = *stored
+	}
+	if err := def.Normalize(); err != nil {
+		// 存储内容损坏时退回默认值，不让验签/签名流程崩溃。
+		return DefaultScopeSettings(), nil
+	}
+	return def, nil
+}
+
+// SaveSettings 保存指定作用域的设置。
+func (s *Store) SaveSettings(scopeID int64, cfg ScopeSettings) error {
+	if err := cfg.Normalize(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return err
+	}
+	if s.state.Settings == nil {
+		s.state.Settings = map[string]*ScopeSettings{}
+	}
+	key := strconv.FormatInt(scopeID, 10)
+	copyCfg := cfg
+	old, hadOld := s.state.Settings[key]
+	s.state.Settings[key] = &copyCfg
+	if err := s.saveLocked(); err != nil {
+		if hadOld {
+			s.state.Settings[key] = old
+		} else {
+			delete(s.state.Settings, key)
+		}
+		return err
+	}
+	return nil
+}
+
+func validFingerprint(fp string) bool {
+	if len(fp) != 16 {
+		return false
+	}
+	_, err := hex.DecodeString(fp)
+	return err == nil
+}
+
+func ensureTrustMapsLocked(s *Store) {
+	if s.state.Trusted == nil {
+		s.state.Trusted = map[string]map[string]*TrustedKey{}
+	}
+}
+
+// TrustKey 为用户个人信任列表添加/更新一条公钥指纹信任记录。
+//
+// keyID/algorithm 可为空；若提供 keyID，则同一用户下该 keyID 不能绑定不同指纹。
+func (s *Store) TrustKey(ownerUID int64, fingerprint, keyID, algorithm string) error {
+	fp := NormalizeFingerprint(fingerprint)
+	if !validFingerprint(fp) {
+		return errors.New("公钥指纹格式非法（应为 16 位十六进制）")
+	}
+	kid := NormalizeKeyID(keyID)
+	if kid != "" && !validKeyID(kid) {
+		return errors.New("密钥编号格式非法（应形如 K + 12 位十六进制）")
+	}
+	alg := strings.ToLower(strings.TrimSpace(algorithm))
+	owner := strconv.FormatInt(ownerUID, 10)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return err
+	}
+	ensureTrustMapsLocked(s)
+	if s.state.Trusted[owner] == nil {
+		s.state.Trusted[owner] = map[string]*TrustedKey{}
+	}
+	list := s.state.Trusted[owner]
+	// 检查同一 keyID 是否已绑定到另一个指纹。
+	if kid != "" {
+		for otherFP, ent := range list {
+			if ent.KeyID == kid && otherFP != fp {
+				return fmt.Errorf("密钥编号 %s 已绑定到指纹 %s，不能再绑定到 %s", kid, otherFP, fp)
+			}
+		}
+	}
+	if old, ok := list[fp]; ok {
+		if old.KeyID != "" && kid != "" && old.KeyID != kid {
+			return fmt.Errorf("指纹 %s 已绑定到密钥编号 %s，不能改为 %s", fp, old.KeyID, kid)
+		}
+		if kid != "" {
+			old.KeyID = kid
+		}
+		if alg != "" {
+			old.Algorithm = alg
+		}
+		if old.KeyID == "" && kid == "" {
+			old.KeyID = ""
+		}
+		old.AddedAt = time.Now().Unix()
+	} else {
+		list[fp] = &TrustedKey{Fingerprint: fp, KeyID: kid, Algorithm: alg, AddedAt: time.Now().Unix()}
+	}
+	if err := s.saveLocked(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validKeyID(kid string) bool {
+	if len(kid) != 13 || kid[0] != 'K' {
+		return false
+	}
+	_, err := hex.DecodeString(kid[1:])
+	return err == nil
+}
+
+// UntrustKey 按指纹或密钥编号移除用户信任记录。
+func (s *Store) UntrustKey(ownerUID int64, query string) error {
+	q := strings.ToUpper(strings.TrimSpace(query))
+	if q == "" {
+		return errors.New("请提供要取消信任的公钥指纹或密钥编号")
+	}
+	owner := strconv.FormatInt(ownerUID, 10)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return err
+	}
+	if s.state.Trusted == nil {
+		return errors.New("信任列表为空")
+	}
+	list := s.state.Trusted[owner]
+	removed := false
+	for fp, ent := range list {
+		if fp == q || (ent.KeyID != "" && ent.KeyID == q) {
+			delete(list, fp)
+			removed = true
+		}
+	}
+	if !removed {
+		return fmt.Errorf("信任列表中找不到 %s", q)
+	}
+	return s.saveLocked()
+}
+
+// ListTrusted 返回用户个人信任的公钥记录（按添加时间倒序）。
+func (s *Store) ListTrusted(ownerUID int64) ([]*TrustedKey, error) {
+	owner := strconv.FormatInt(ownerUID, 10)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return nil, err
+	}
+	list := s.state.Trusted[owner]
+	out := make([]*TrustedKey, 0, len(list))
+	for _, ent := range list {
+		c := *ent
+		out = append(out, &c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AddedAt != out[j].AddedAt {
+			return out[i].AddedAt > out[j].AddedAt
+		}
+		return out[i].Fingerprint < out[j].Fingerprint
+	})
+	return out, nil
+}
+
+// IsTrusted 判断某用户是否信任给定公钥指纹/密钥编号。
+// conflict=true 表示密钥编号与已信任的指纹发生冲突（疑似密钥替换）。
+func (s *Store) IsTrusted(ownerUID int64, fingerprint, keyID string) (trusted bool, conflict bool, err error) {
+	fp := NormalizeFingerprint(fingerprint)
+	kid := NormalizeKeyID(keyID)
+	owner := strconv.FormatInt(ownerUID, 10)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return false, false, err
+	}
+	list := s.state.Trusted[owner]
+	if kid != "" {
+		for otherFP, ent := range list {
+			if ent.KeyID == kid && otherFP != fp {
+				return false, true, nil
+			}
+		}
+	}
+	if ent, ok := list[fp]; ok {
+		if ent.KeyID != "" && kid != "" && ent.KeyID != kid {
+			return false, true, nil
+		}
+		return true, false, nil
+	}
+	return false, false, nil
+}
+
+// IsSignatureUsed 查询签名编号在指定作用域是否已经被使用过（用于防重放）。
+func (s *Store) IsSignatureUsed(scopeID int64, sigID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return false, err
+	}
+	key := strconv.FormatInt(scopeID, 10) + ":" + NormalizeSigID(sigID)
+	exp, ok := s.state.Used[key]
+	if !ok {
+		return false, nil
+	}
+	if exp > 0 && exp <= time.Now().Unix() {
+		return false, nil
+	}
+	return true, nil
+}
+
+// MarkSignatureUsed 原子标记签名编号已在指定作用域使用；若已存在则返回 true。
+// 会自动清理已过期的使用记录，避免状态无限增长。
+func (s *Store) MarkSignatureUsed(scopeID int64, sigID string, expiresAt int64, now int64) (alreadyUsed bool, err error) {
+	key := strconv.FormatInt(scopeID, 10) + ":" + NormalizeSigID(sigID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return false, err
+	}
+	if s.state.Used == nil {
+		s.state.Used = map[string]int64{}
+	}
+	for k, exp := range s.state.Used {
+		if exp > 0 && exp <= now {
+			delete(s.state.Used, k)
+		}
+	}
+	if _, ok := s.state.Used[key]; ok {
+		return true, nil
+	}
+	s.state.Used[key] = expiresAt
+	if err := s.saveLocked(); err != nil {
+		delete(s.state.Used, key)
+		return false, err
+	}
+	return false, nil
+}
