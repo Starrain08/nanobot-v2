@@ -413,35 +413,9 @@ func helpMarkdown() string {
 	return b.String()
 }
 
-func shortAlgorithmNote(id string) string {
-	switch id {
-	case "ed25519":
-		return "Ed25519 签名"
-	case "ecdsa-p256":
-		return "P-256/SHA-256"
-	case "ecdsa-p384":
-		return "P-384/SHA-384"
-	case "rsa-pss-2048":
-		return "RSA-PSS 2048"
-	case "rsa-pss-3072":
-		return "RSA-PSS 3072"
-	case "ml-dsa-44":
-		return "ML-DSA 安全级 2"
-	case "ml-dsa-65":
-		return "ML-DSA 安全级 3"
-	case "ml-dsa-87":
-		return "ML-DSA 安全级 5"
-	case "slh-dsa-sha2-128s":
-		return "SLH-DSA 小较慢"
-	case "slh-dsa-sha2-128f":
-		return "SLH-DSA 快较大"
-	default:
-		return ""
-	}
-}
-
-// algorithmMarkdown 输出短行代码块：每块 ≤6 行、每行 ≤34 显示列，
-// 避免 QQ 代码块在手机端自动折行或被折叠成「查看全部」。
+// algorithmMarkdown 使用与「常用指令」一致的块引用列表样式：
+// 每条算法以「- 算法ID（显示名）：说明」展示；算法 ID 是可点击的文本交互标签，
+// 点击后填入「签名密钥生成 <算法> 」方便直接生成密钥。
 func algorithmMarkdown() string {
 	groups := []struct {
 		family string
@@ -453,16 +427,15 @@ func algorithmMarkdown() string {
 	var b strings.Builder
 	b.WriteString("## 签名算法\n")
 	for _, g := range groups {
-		b.WriteString("\n### " + g.title + "\n```text\n")
+		b.WriteString("\n### " + g.title + "\n\n")
 		for _, a := range core.ListAlgorithms() {
 			if a.Family != g.family {
 				continue
 			}
-			fmt.Fprintf(&b, "%-17s %s\n", a.ID, shortAlgorithmNote(a.ID))
+			fmt.Fprintf(&b, "> - %s（%s）：%s\n", cmdInputTag("签名密钥生成 "+a.ID+" ", a.ID), a.Display, a.Note)
 		}
-		b.WriteString("```\n")
 	}
-	b.WriteString("\n签名密钥生成 <算法> [标签]")
+	b.WriteString("\n用「签名密钥生成 <算法> [标签]」创建对应密钥；点击算法 ID 可自动填入输入框。")
 	return b.String()
 }
 
@@ -474,7 +447,8 @@ func sendAlgorithms(ctx *zero.Ctx, outerEventID string) {
 	sendMarkdownNav(ctx, algorithmMarkdown())
 }
 
-func settingsCurrentBlock(scope int64, cfg core.ScopeSettings) string {
+// settingsCurrentList 以块引用列表展示当前设置。
+func settingsCurrentList(scope int64, cfg core.ScopeSettings) string {
 	pre := "兼容"
 	if cfg.Prehash == core.PrehashStandard {
 		pre = "标准"
@@ -494,50 +468,51 @@ func settingsCurrentBlock(scope int64, cfg core.ScopeSettings) string {
 	if cfg.ExternalCompat == core.ExternalCompatible {
 		ext = "兼容（compatible）"
 	}
-	return fmt.Sprintf("作用域     : %d\n哈希算法   : %s（%s）\nPrehash    : %s（%s）\n密钥信任   : %s（%s）\n重放保护   : %s（%s）\n有效期     : %d 秒\n外部兼容   : %s",
+	return fmt.Sprintf("> - 作用域：%d\n> - 哈希算法：%s（%s）\n> - Prehash：%s（%s）\n> - 密钥信任：%s（%s）\n> - 重放保护：%s（%s）\n> - 有效期：%d 秒\n> - 外部兼容：%s\n",
 		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, pre, cfg.Prehash, trust, cfg.KeyTrust, replay, cfg.Replay, cfg.TTLSeconds, ext)
 }
 
-// settingsOverviewMarkdown 按功能拆成多个短代码块（≤8 行、每行 ≤35 显示列），
-// 代码块内只放可直接复制的一行一条指令，解释文字放块外，保证手机端可读。
 func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) string {
 	var b strings.Builder
-	b.WriteString("## 签名设置\n\n当前签名设置：\n```text\n")
-	b.WriteString(settingsCurrentBlock(scope, cfg))
-	b.WriteString("\n```\n\n### 摘要与 prehash\n```text\n")
-	b.WriteString("签名设置 哈希算法 SHA-256\n")
-	b.WriteString("签名设置 哈希算法 SHA-384\n")
-	b.WriteString("签名设置 哈希算法 SHA-512\n")
-	b.WriteString("签名设置 prehash 兼容\n")
-	b.WriteString("签名设置 prehash 标准\n")
-	b.WriteString("```\n标准 prehash：HashML-DSA / HashSLH-DSA / Ed25519ph。\n\n")
-	b.WriteString("### 安全策略\n```text\n")
-	b.WriteString("签名设置 密钥信任 严格\n")
-	b.WriteString("签名设置 密钥信任 首次信任\n")
-	b.WriteString("签名设置 密钥信任 宽松\n")
-	b.WriteString("签名设置 重放保护 开启\n")
-	b.WriteString("签名设置 重放保护 关闭\n")
-	b.WriteString("签名设置 外部兼容 独立\n")
-	b.WriteString("签名设置 外部兼容 兼容\n")
-	b.WriteString("签名设置 有效期 24h\n")
-	b.WriteString("```\n有效期范围：1 分钟 ~ 30 天。\n\n")
-	b.WriteString("### 个人信任列表\n```text\n")
-	b.WriteString("签名设置 信任指纹 <指纹> [密钥编号]\n")
-	b.WriteString("签名设置 信任密钥 <密钥编号>\n")
-	b.WriteString("签名设置 取消信任 <指纹|密钥编号>\n")
-	b.WriteString("签名设置 信任列表\n")
-	b.WriteString("```\n")
+	b.WriteString("## 签名设置\n\n### 当前签名设置\n\n")
+	b.WriteString(settingsCurrentList(scope, cfg))
+	b.WriteString("\n### 修改设置\n\n")
+	items := []struct {
+		text, show, desc string
+	}{
+		{"签名设置 哈希算法 ", "签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "新签名的摘要算法"},
+		{"签名设置 prehash ", "签名设置 prehash 兼容|标准", "标准=HashML-DSA / HashSLH-DSA / Ed25519ph"},
+		{"签名设置 密钥信任 ", "签名设置 密钥信任 严格|首次信任|宽松", "验签时的公钥信任策略"},
+		{"签名设置 重放保护 ", "签名设置 重放保护 开启|关闭", "同一签名只能成功使用一次"},
+		{"签名设置 外部兼容 ", "签名设置 外部兼容 独立|兼容", "兼容=标准原始 .sig + SPKI PEM .pub"},
+		{"签名设置 有效期 ", "签名设置 有效期 24h", "有效范围 1 分钟 ~ 30 天"},
+	}
+	for i, it := range items {
+		fmt.Fprintf(&b, "> %d. %s · %s\n", i+1, cmdInputTag(it.text, it.show), it.desc)
+	}
+	b.WriteString("\n### 个人信任列表\n\n")
+	trust := []struct {
+		text, show, desc string
+	}{
+		{"签名设置 信任指纹 ", "签名设置 信任指纹 <指纹> [密钥编号]", "信任外部公钥指纹"},
+		{"签名设置 信任密钥 ", "签名设置 信任密钥 <本地密钥编号>", "信任本地密钥"},
+		{"签名设置 取消信任 ", "签名设置 取消信任 <指纹|密钥编号>", "取消已信任的公钥"},
+		{"签名设置 信任列表", "签名设置 信任列表", "查看个人信任列表"},
+	}
+	for i, it := range trust {
+		fmt.Fprintf(&b, "> %d. %s · %s\n", i+1, cmdInputTag(it.text, it.show), it.desc)
+	}
 	adminNote := "群聊修改安全选项需管理员/超管；私聊本人即可。"
 	if list, err := getStore().ListTrusted(uid); err == nil {
-		fmt.Fprintf(&b, "你的个人信任公钥：%d 个。%s\n", len(list), adminNote)
+		fmt.Fprintf(&b, "\n你的个人信任公钥：%d 个。%s\n", len(list), adminNote)
 	} else {
-		fmt.Fprintf(&b, "%s\n", adminNote)
+		fmt.Fprintf(&b, "\n%s\n", adminNote)
 	}
 	return b.String()
 }
 
 func settingsUpdatedMarkdown(scope int64, cfg core.ScopeSettings) string {
-	return "## 签名设置已更新\n\n当前签名设置：\n```text\n" + settingsCurrentBlock(scope, cfg) + "\n```"
+	return "## 签名设置已更新\n\n" + settingsCurrentList(scope, cfg)
 }
 
 func sendSettingsOverview(ctx *zero.Ctx, scope int64, cfg core.ScopeSettings, outerEventID string) {

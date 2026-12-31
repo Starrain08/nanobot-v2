@@ -856,7 +856,7 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 	// 其他指令仍正常响应。
 	esignFeed(t, h, group, user, "签名算法", nil)
 	got := esignCollectUntil(t, h, "## 签名算法", 10*time.Second)
-	if !strings.Contains(got, "ed25519") || !strings.Contains(got, "```") {
+	if !strings.Contains(got, "> - <qqbot-cmd-input ") || !strings.Contains(got, "Edwards25519 曲线签名") || strings.Contains(got, "```") {
 		t.Fatalf("签名算法 reply unexpected: %q", got)
 	}
 }
@@ -900,7 +900,8 @@ func esignClickButton(t *testing.T, h *harness, group, user, data, want string) 
 	return esignCollectUntil(t, h, want, 10*time.Second)
 }
 
-// 帮助/算法/设置：按钮回调直接返回精简 Markdown，算法与设置使用短代码块。
+// 帮助/算法/设置：按钮回调直接返回精简 Markdown；算法与设置使用与「常用指令」
+// 相同的块引用列表 + qqbot-cmd-input 形式，不再使用 fenced text 代码块。
 func TestEsignHelpCallbackButtonsAndCodeBlocks(t *testing.T) {
 	h := newHarness(t)
 	suffix := fmt.Sprint(time.Now().UnixNano())
@@ -908,73 +909,70 @@ func TestEsignHelpCallbackButtonsAndCodeBlocks(t *testing.T) {
 	user := "U_ESIGN_CB_" + suffix
 
 	got := esignClickButton(t, h, group, user, "esign:settings", "## 签名设置")
-	for _, want := range []string{"## 签名设置", "```text", "当前签名设置", "哈希算法", "SHA-256", "legacy", "Prehash", "密钥信任", "重放保护", "有效期", "外部兼容",
-		"签名设置 哈希算法 SHA-256", "签名设置 哈希算法 SHA-384", "签名设置 哈希算法 SHA-512",
-		"签名设置 prehash 兼容", "签名设置 prehash 标准",
-		"签名设置 密钥信任 严格", "签名设置 密钥信任 首次信任", "签名设置 密钥信任 宽松",
-		"签名设置 重放保护 开启", "签名设置 重放保护 关闭",
-		"签名设置 外部兼容 独立", "签名设置 外部兼容 兼容",
-		"签名设置 信任指纹", "签名设置 信任密钥", "签名设置 取消信任", "签名设置 信任列表", "```"} {
+	for _, want := range []string{"## 签名设置", "### 当前签名设置", "> - 哈希算法：SHA-256（sha256）", "> - Prehash：兼容（legacy）", "> - 密钥信任：严格（strict）", "> - 重放保护：开启（strict）", "> - 有效期：86400 秒", "> - 外部兼容：独立（independent）", "### 修改设置", "### 个人信任列表", "> 1. <qqbot-cmd-input "} {
 		if !strings.Contains(got, want) {
-			t.Fatalf("设置按钮回复缺少 %q: %q", want, got)
+			t.Fatalf("设置回复缺少 %q: %q", want, got)
 		}
 	}
-	assertReadableCodeBlocks(t, "签名设置", got, 8, 36)
+	if strings.Contains(got, "```") {
+		t.Fatalf("设置回复不应再使用 fenced text 代码块: %q", got)
+	}
+	setTags := decodeCmdTags(t, got)
+	for _, wantShow := range []string{"签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "签名设置 prehash 兼容|标准", "签名设置 密钥信任 严格|首次信任|宽松", "签名设置 重放保护 开启|关闭", "签名设置 外部兼容 独立|兼容", "签名设置 有效期 24h", "签名设置 信任指纹 <指纹> [密钥编号]", "签名设置 信任密钥 <本地密钥编号>", "签名设置 取消信任 <指纹|密钥编号>", "签名设置 信任列表"} {
+		if !setTags[wantShow] {
+			t.Fatalf("设置回复缺少可点击指令 %q（已有 %v）", wantShow, setTags)
+		}
+	}
 	got = esignClickButton(t, h, group, user, "esign:algorithms", "## 签名算法")
-	for _, want := range []string{"## 签名算法", "### 经典非对称", "### 后量子", "```text", "ed25519", "Ed25519 签名", "ecdsa-p256", "P-256/SHA-256", "ecdsa-p384", "P-384/SHA-384", "rsa-pss-2048", "RSA-PSS 2048", "rsa-pss-3072", "RSA-PSS 3072", "ml-dsa-44", "ML-DSA 安全级 2", "ml-dsa-65", "ML-DSA 安全级 3", "ml-dsa-87", "ML-DSA 安全级 5", "slh-dsa-sha2-128s", "SLH-DSA 小较慢", "slh-dsa-sha2-128f", "SLH-DSA 快较大"} {
+	for _, want := range []string{"## 签名算法", "### 经典非对称", "### 后量子", "（Ed25519）：Edwards25519 曲线签名（RFC 8032）", "（ECDSA P-256）：NIST P-256 椭圆曲线 + SHA-256（ASN.1 DER 签名）", "（RSA-PSS 2048）：RSA-PSS（SHA-256，2048 位模数）", "（ML-DSA-44）：格密码签名（NIST FIPS 204，安全级别 2）", "（SLH-DSA-SHA2-128s）：哈希签名（NIST FIPS 205，签名小但较慢）", "（SLH-DSA-SHA2-128f）：哈希签名（NIST FIPS 205，签名快但较大）", "> - <qqbot-cmd-input "} {
 		if !strings.Contains(got, want) {
-			t.Fatalf("算法按钮回复缺少 %q: %q", want, got)
+			t.Fatalf("算法回复缺少 %q: %q", want, got)
 		}
 	}
-	assertReadableCodeBlocks(t, "签名算法", got, 6, 36)
+	if strings.Contains(got, "```") {
+		t.Fatalf("算法回复不应再使用 fenced text 代码块: %q", got)
+	}
+	algTags := decodeCmdTags(t, got)
+	for _, id := range []string{"ed25519", "ecdsa-p256", "ecdsa-p384", "rsa-pss-2048", "rsa-pss-3072", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "slh-dsa-sha2-128s", "slh-dsa-sha2-128f"} {
+		if !algTags[id] {
+			t.Fatalf("算法回复缺少可点击算法 %q（已有 %v）", id, algTags)
+		}
+	}
+	if strings.Count(got, "> - <qqbot-cmd-input ") != 10 {
+		t.Fatalf("算法列表应有 10 条块引用列表项: %q", got)
+	}
 	got = esignClickButton(t, h, group, user, "esign:help", "# 文件签名帮助")
-	if !strings.Contains(got, "## 常用指令") || !strings.Contains(got, "<qqbot-cmd-input ") {
+	if !strings.Contains(got, "## 常用指令") || !strings.Contains(got, "> 1. <qqbot-cmd-input ") {
 		t.Fatalf("帮助按钮回复不是帮助 markdown: %q", got)
 	}
-	// 直接发送「签名设置」与「签名算法」也返回短代码块 Markdown（保持命令与按钮一致）。
+	// 直接发送「签名设置」与「签名算法」也返回同款块引用列表 Markdown。
 	got = esignSayWait(t, h, group, user, "签名设置", nil, "## 签名设置")
-	if !strings.Contains(got, "```text") || !strings.Contains(got, "当前签名设置") {
-		t.Fatalf("签名设置直接回复 code block unexpected: %q", got)
+	if strings.Contains(got, "```") || !strings.Contains(got, "### 当前签名设置") || !strings.Contains(got, "### 修改设置") {
+		t.Fatalf("签名设置直接回复列表 unexpected: %q", got)
 	}
-	assertReadableCodeBlocks(t, "签名设置(指令)", got, 8, 36)
 	got = esignSayWait(t, h, group, user, "签名算法", nil, "## 签名算法")
-	if !strings.Contains(got, "```text") || !strings.Contains(got, "Ed25519 签名") {
-		t.Fatalf("签名算法直接回复 code block unexpected: %q", got)
+	if strings.Contains(got, "```") || !strings.Contains(got, "（SLH-DSA-SHA2-128f）：哈希签名（NIST FIPS 205，签名快但较大）") {
+		t.Fatalf("签名算法直接回复列表 unexpected: %q", got)
 	}
-	assertReadableCodeBlocks(t, "签名算法(指令)", got, 6, 36)
 }
 
-// assertReadableCodeBlocks 校验 Markdown 中的每个 fenced code block：
-// 行数不超过 maxLines（避免 QQ 折叠「查看全部」），每行显示宽度不超过 maxCols
-// （ASCII=1，中文/全角=2，避免手机端自动折行）。
-func assertReadableCodeBlocks(t *testing.T, name, md string, maxLines, maxCols int) {
+// decodeCmdTags 解码 Markdown 中的 qqbot-cmd-input 标签，返回 show 文案集合；
+// 同时校验 text/show 经 urlencode 后不超过官方 100 字符限制。
+func decodeCmdTags(t *testing.T, md string) map[string]bool {
 	t.Helper()
-	parts := strings.Split(md, "```text\n")
-	if len(parts) < 2 {
-		t.Fatalf("%s 没有 text 代码块: %q", name, md)
+	re := regexp.MustCompile(`<qqbot-cmd-input text="([^"]+)" show="([^"]+)" reference="false" />`)
+	out := map[string]bool{}
+	matches := re.FindAllStringSubmatch(md, -1)
+	if len(matches) == 0 {
+		t.Fatalf("markdown 中没有 qqbot-cmd-input 标签: %q", md)
 	}
-	for i := 1; i < len(parts); i++ {
-		seg := parts[i]
-		j := strings.Index(seg, "\n```")
-		if j < 0 {
-			t.Fatalf("%s 第 %d 个代码块未闭合: %q", name, i, md)
+	for _, m := range matches {
+		text, err1 := url.QueryUnescape(m[1])
+		show, err2 := url.QueryUnescape(m[2])
+		if err1 != nil || err2 != nil || text == "" || show == "" || len([]rune(text)) > 100 || len([]rune(show)) > 100 {
+			t.Fatalf("指令标签 urlencode 或长度非法: %v %v text=%q show=%q", err1, err2, text, show)
 		}
-		lines := strings.Split(strings.TrimSuffix(seg[:j], "\n"), "\n")
-		if len(lines) > maxLines {
-			t.Fatalf("%s 第 %d 个代码块 %d 行超过 %d 行（会被 QQ 折叠）: %q", name, i, len(lines), maxLines, seg[:j])
-		}
-		for _, ln := range lines {
-			w := 0
-			for _, r := range ln {
-				if r > 0x7F {
-					w += 2
-				} else {
-					w++
-				}
-			}
-			if w > maxCols {
-				t.Fatalf("%s 第 %d 个代码块行宽 %d 超过 %d（会折行）: %q", name, i, w, maxCols, ln)
-			}
-		}
+		out[show] = true
 	}
+	return out
 }
