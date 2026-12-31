@@ -677,3 +677,82 @@ func TestSignerProvenanceSigned(t *testing.T) {
 		}
 	}
 }
+
+// 文件名是否纳入签名范围：默认纳入；不纳入后改名仍可通过，但媒体类型仍校验；
+// 信封的 file_name_signed 标志本身也纳入清单签名，不能偷偷改回纳入。
+func TestFileNameSigningScope(t *testing.T) {
+	def := DefaultScopeSettings()
+	if def.FileNameSigned != FileNameSignedInclude {
+		t.Fatalf("default filename signed=%q", def.FileNameSigned)
+	}
+	for in, want := range map[string]string{"纳入": FileNameSignedInclude, "不纳入": FileNameSignedExclude, "exclude": FileNameSignedExclude, "include": FileNameSignedInclude} {
+		got, err := NormalizeFileNameSigned(in)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeFileNameSigned(%q)=(%q,%v) want %q", in, got, err, want)
+		}
+	}
+	cfg := ScopeSettings{FileNameSigned: "不纳入"}
+	if err := cfg.Normalize(); err != nil || cfg.FileNameSigned != FileNameSignedExclude {
+		t.Fatalf("normalize exclude: %+v err=%v", cfg, err)
+	}
+
+	alg, _ := Lookup("ed25519")
+	pub, priv, _ := alg.KeyGen()
+	key := &KeyRecord{KeyID: "K0123456789AB", OwnerUID: 1, Algorithm: alg.ID,
+		PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv)}
+	data := []byte("rename allowed payload")
+	digest, size, _ := HashBytesWithAlg(data, HashSHA256)
+	now := time.Now().Unix()
+	mk := func(exclude bool, name string) *Envelope {
+		env, err := SignArtifact(SignParams{
+			Key: key, Mode: ModeHash, Prehash: PrehashStandard, HashAlg: HashSHA256,
+			FileName: name, ContentType: "text/plain", FileSize: size, Digest: digest,
+			IssuedAt: now, ExpiresAt: now + 3600, Nonce: "0123456789abcdef0123456789abcdef",
+			ExcludeFileName: exclude,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+	// 不纳入文件名：改名后仍通过。
+	ex := mk(true, "orig.txt")
+	if ex.FileNameSigned == nil || *ex.FileNameSigned {
+		t.Fatal("exclude envelope should carry FileNameSigned=false")
+	}
+	if strings.Contains(string(ex.ManifestBytes()), `"file_name":"orig.txt"`) {
+		t.Fatalf("excluded filename leaked into manifest: %s", ex.ManifestBytes())
+	}
+	if !strings.Contains(string(ex.ManifestBytes()), `"file_name_signed":false`) {
+		t.Fatalf("manifest should mark file_name_signed=false: %s", ex.ManifestBytes())
+	}
+	res, err := VerifyArtifact(ex, nil, digest, size, "renamed.txt", "text/plain")
+	if err != nil || !res.CryptoValid || !res.MetadataMatch || !res.ContentMatch {
+		t.Fatalf("exclude filename should allow rename: %+v err=%v", res, err)
+	}
+	// 媒体类型仍必须一致。
+	res, err = VerifyArtifact(ex, nil, digest, size, "renamed.txt", "image/png")
+	if err != nil || res.CryptoValid || res.MetadataMatch {
+		t.Fatalf("exclude filename should still reject media type change: %+v err=%v", res, err)
+	}
+	// 篡改信封中的标志（把 exclude 改回默认 include）：清单变化，签名失败。
+	flipped := *ex
+	flipped.FileNameSigned = nil
+	res, err = VerifyArtifact(&flipped, nil, digest, size, "renamed.txt", "text/plain")
+	if err != nil || res.MetadataMatch || res.CryptoValid {
+		t.Fatalf("flipping file_name_signed should fail metadata signature: %+v err=%v", res, err)
+	}
+	// 纳入文件名（默认）：改名被拒绝。
+	inc := mk(false, "orig.txt")
+	if inc.FileNameSigned != nil {
+		t.Fatal("default include envelope should keep nil FileNameSigned")
+	}
+	res, err = VerifyArtifact(inc, nil, digest, size, "renamed.txt", "text/plain")
+	if err != nil || res.CryptoValid || res.MetadataMatch {
+		t.Fatalf("include filename should reject rename: %+v err=%v", res, err)
+	}
+	res, err = VerifyArtifact(inc, nil, digest, size, "orig.txt", "text/plain")
+	if err != nil || !res.CryptoValid || !res.MetadataMatch {
+		t.Fatalf("include filename same name should pass: %+v err=%v", res, err)
+	}
+}

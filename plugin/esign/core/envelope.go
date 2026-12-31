@@ -61,6 +61,14 @@ type Envelope struct {
 	SignerName    string `json:"signer_name,omitempty"`
 	SignGroupID   int64  `json:"sign_group_id,omitempty"`
 	SignGroupName string `json:"sign_group_name,omitempty"`
+	// FileNameSigned 为 nil（旧签名/默认）或 true 表示文件名纳入签名范围；
+	// false 表示文件名不纳入签名范围（改名后仍可验签）。
+	FileNameSigned *bool `json:"file_name_signed,omitempty"`
+}
+
+// IsFileNameSigned 返回文件名是否纳入签名保护范围（默认纳入）。
+func (e *Envelope) IsFileNameSigned() bool {
+	return e == nil || e.FileNameSigned == nil || *e.FileNameSigned
 }
 
 // SignatureRecord 是机器人服务端保存的签名索引项。
@@ -102,10 +110,20 @@ type signedManifest struct {
 	SignerName     string `json:"signer_name,omitempty"`
 	SignGroupID    int64  `json:"sign_group_id,omitempty"`
 	SignGroupName  string `json:"sign_group_name,omitempty"`
+	FileNameSigned *bool  `json:"file_name_signed,omitempty"`
 }
 
 // ManifestBytes 返回 v2 规范化元数据清单的确定性 JSON 字节。
 func (e *Envelope) ManifestBytes() []byte {
+	fileName := e.FileName
+	var flag *bool
+	if !e.IsFileNameSigned() {
+		// 文件名不纳入签名范围：清单中置空并显式标记 false；旧签名/默认纳入时
+		// 两个字段均省略，保持与历史签名清单字节完全兼容。
+		fileName = ""
+		f := false
+		flag = &f
+	}
 	m := signedManifest{
 		Domain:         EnvelopeFormat,
 		Mode:           e.Mode,
@@ -114,7 +132,7 @@ func (e *Envelope) ManifestBytes() []byte {
 		Algorithm:      e.Algorithm,
 		KeyID:          e.KeyID,
 		KeyFingerprint: e.KeyFingerprint,
-		FileName:       e.FileName,
+		FileName:       fileName,
 		ContentType:    e.ContentType,
 		FileSize:       e.FileSize,
 		Digest:         e.Digest,
@@ -125,6 +143,7 @@ func (e *Envelope) ManifestBytes() []byte {
 		SignerName:     e.SignerName,
 		SignGroupID:    e.SignGroupID,
 		SignGroupName:  e.SignGroupName,
+		FileNameSigned: flag,
 	}
 	raw, _ := json.Marshal(&m)
 	return raw
@@ -375,22 +394,23 @@ func RandomNonce() (string, error) {
 
 // SignParams 是 v2 签名所需的全部内容与元数据。
 type SignParams struct {
-	Key           *KeyRecord
-	Mode          string
-	Prehash       string
-	HashAlg       string
-	FileName      string
-	ContentType   string
-	FileSize      int64
-	Digest        string // hash 模式必填；file 模式可不填由 data 计算
-	Data          []byte // file 模式必填（整文件模式需要完整文件字节）
-	IssuedAt      int64
-	ExpiresAt     int64
-	Nonce         string
-	SignerUID     int64
-	SignerName    string
-	SignGroupID   int64
-	SignGroupName string
+	Key             *KeyRecord
+	Mode            string
+	Prehash         string
+	HashAlg         string
+	FileName        string
+	ContentType     string
+	FileSize        int64
+	Digest          string // hash 模式必填；file 模式可不填由 data 计算
+	Data            []byte // file 模式必填（整文件模式需要完整文件字节）
+	IssuedAt        int64
+	ExpiresAt       int64
+	Nonce           string
+	SignerUID       int64
+	SignerName      string
+	SignGroupID     int64
+	SignGroupName   string
+	ExcludeFileName bool // true：文件名不纳入签名范围
 }
 
 // SignArtifact 生成 v2 信封：元数据清单 + 内容摘要 + 时间/nonce 全部纳入签名保护。
@@ -423,6 +443,11 @@ func SignArtifact(p SignParams) (*Envelope, error) {
 	if strings.TrimSpace(p.FileName) == "" {
 		return nil, errors.New("缺少文件名元数据")
 	}
+	var fileNameSigned *bool
+	if p.ExcludeFileName {
+		f := false
+		fileNameSigned = &f
+	}
 	envelope := &Envelope{
 		Format:         EnvelopeFormat,
 		Mode:           mode,
@@ -442,6 +467,7 @@ func SignArtifact(p SignParams) (*Envelope, error) {
 		SignerName:     p.SignerName,
 		SignGroupID:    p.SignGroupID,
 		SignGroupName:  p.SignGroupName,
+		FileNameSigned: fileNameSigned,
 	}
 	if mode == ModeFile {
 		if len(p.Data) == 0 {
@@ -602,8 +628,10 @@ func VerifyArtifact(env *Envelope, data []byte, actualHash string, actualSize in
 		return res, nil
 	}
 
-	// v2
-	res.MetadataMatch = actualName == checked.FileName && actualMediaType == checked.ContentType
+	// v2：文件名是否纳入签名范围由信封的 FileNameSigned 标志决定（默认纳入）；
+	// 媒体类型始终纳入元数据校验。
+	nameMatch := !checked.IsFileNameSigned() || actualName == checked.FileName
+	res.MetadataMatch = nameMatch && actualMediaType == checked.ContentType
 	if actualSize != checked.FileSize || actualHash != checked.Digest {
 		return res, nil
 	}

@@ -1510,3 +1510,122 @@ func TestEsignCommandFirstSignAndSignerInfo(t *testing.T) {
 	}
 	waitTempClean(t)
 }
+
+// 设置项「文件名签名 纳入|不纳入」：不纳入后同一内容改名仍验签通过；纳入时改名被拒。
+func TestEsignFileNameScopeSetting(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_FNAME_" + suffix
+	admin := "U_ESIGN_FNAME_" + suffix
+	now := time.Now().Unix()
+	data := []byte("filename scope setting payload with identical bytes")
+	var sigExclude, sigInclude []byte
+	var fpEx, fpInc string
+	{
+		alg, _ := core.Lookup("ed25519")
+		pub, priv, err := alg.KeyGen()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := &core.KeyRecord{KeyID: "K555555555555", OwnerUID: 888, Algorithm: alg.ID,
+			PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv)}
+		digest, size, _ := core.HashBytesWithAlg(data, core.HashSHA256)
+		nonce, _ := core.RandomNonce()
+		env, err := core.SignArtifact(core.SignParams{
+			Key: key, Mode: core.ModeHash, Prehash: core.PrehashLegacy, HashAlg: core.HashSHA256,
+			FileName: "orig.txt", ContentType: "file", FileSize: size, Digest: digest,
+			IssuedAt: now, ExpiresAt: now + 3600, Nonce: nonce, ExcludeFileName: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigExclude, _ = core.MarshalEnvelope(env)
+		fpEx = core.Fingerprint(pub)
+	}
+	{
+		alg, _ := core.Lookup("ed25519")
+		pub, priv, err := alg.KeyGen()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := &core.KeyRecord{KeyID: "K666666666666", OwnerUID: 889, Algorithm: alg.ID,
+			PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv)}
+		digest, size, _ := core.HashBytesWithAlg(data, core.HashSHA256)
+		nonce, _ := core.RandomNonce()
+		env, err := core.SignArtifact(core.SignParams{
+			Key: key, Mode: core.ModeHash, Prehash: core.PrehashLegacy, HashAlg: core.HashSHA256,
+			FileName: "orig.txt", ContentType: "file", FileSize: size, Digest: digest,
+			IssuedAt: now, ExpiresAt: now + 3600, Nonce: nonce, ExcludeFileName: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigInclude, _ = core.MarshalEnvelope(env)
+		fpInc = core.Fingerprint(pub)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/renamed.txt":
+			_, _ = w.Write(data)
+		case "/exclude.sig":
+			_, _ = w.Write(sigExclude)
+		case "/include.sig":
+			_, _ = w.Write(sigInclude)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srcAtt := []esignAttachment{{ContentType: "file", Filename: "renamed.txt", URL: srv.URL + "/renamed.txt", Size: len(data)}}
+	exSigAtt := []esignAttachment{{ContentType: "file", Filename: "exclude.sig", URL: srv.URL + "/exclude.sig", Size: len(sigExclude)}}
+	incSigAtt := []esignAttachment{{ContentType: "file", Filename: "include.sig", URL: srv.URL + "/include.sig", Size: len(sigInclude)}}
+
+	esignSayWait(t, h, group, admin, "签名设置 信任指纹 "+fpEx+" K555555555555", nil, "已信任公钥指纹")
+	esignSayWait(t, h, group, admin, "签名设置 信任指纹 "+fpInc+" K666666666666", nil, "已信任公钥指纹")
+
+	// 默认：纳入文件名（include）
+	got := esignSayWait(t, h, group, admin, "签名设置", nil, "## 签名设置")
+	if !strings.Contains(got, "文件名签名：纳入（include）") {
+		t.Fatalf("default filename setting should be include: %q", got)
+	}
+	// 管理员切到不纳入
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 文件名签名 不纳入", nil, "签名设置已更新")
+	if !strings.Contains(got, "文件名签名：不纳入（exclude）") {
+		t.Fatalf("exclude filename setting not applied: %q", got)
+	}
+	got = esignSayWait(t, h, group, admin, "签名设置", nil, "## 签名设置")
+	if !strings.Contains(got, "文件名签名：不纳入（exclude）") || !strings.Contains(got, "签名设置 文件名签名 纳入|不纳入") && !strings.Contains(got, "文件名签名") {
+		t.Fatalf("settings view missing filename option: %q", got)
+	}
+	// 不纳入的文件名签名：用改名后的源文件上传，应验签通过
+	esignFeed(t, h, group, admin, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	esignFeed(t, h, group, admin, "文件验签", srcAtt)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	if !strings.Contains(got, "renamed.txt") {
+		t.Fatalf("source not confirmed: %q", got)
+	}
+	esignFeed(t, h, group, admin, "", exSigAtt)
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "验签通过") {
+		t.Fatalf("excluded filename should verify after rename: %q", got)
+	}
+	waitTempClean(t)
+
+	// 切回纳入：改名后的源文件应报元数据不一致
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 文件名签名 纳入", nil, "签名设置已更新")
+	if !strings.Contains(got, "文件名签名：纳入（include）") {
+		t.Fatalf("include filename setting not applied: %q", got)
+	}
+	esignFeed(t, h, group, admin, "文件验签", srcAtt)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	esignFeed(t, h, group, admin, "", incSigAtt)
+	got = esignCollectUntil(t, h, "验签失败", 30*time.Second)
+	if !strings.Contains(got, "文件名/媒体类型") || !strings.Contains(got, "renamed.txt") || !strings.Contains(got, "orig.txt") {
+		t.Fatalf("included filename should reject rename: %q", got)
+	}
+	// 失败后待验签源文件缓存按设计保留供重试；发送新「文件验签」指令清理旧流程后再校验临时目录。
+	esignFeed(t, h, group, admin, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	waitTempClean(t)
+}

@@ -77,6 +77,7 @@ var (
 			"签名设置 重放保护 开启|关闭\n" +
 			"签名设置 有效期 24h|无限\n" +
 			"签名设置 外部兼容 独立|兼容\n" +
+			"签名设置 文件名签名 纳入|不纳入\n" +
 			"签名设置 信任指纹 <指纹> [密钥编号]\n" +
 			"签名设置 信任密钥 <本地密钥编号>\n" +
 			"签名设置 取消信任 <指纹|密钥编号>\n" +
@@ -550,12 +551,16 @@ func settingsCurrentList(scope int64, cfg core.ScopeSettings) string {
 	if cfg.ExternalCompat == core.ExternalCompatible {
 		ext = "兼容（compatible）"
 	}
+	fileSigned := "纳入（include）"
+	if cfg.FileNameSigned == core.FileNameSignedExclude {
+		fileSigned = "不纳入（exclude）"
+	}
 	ttlText := fmt.Sprintf("%d 秒", cfg.TTLSeconds)
 	if cfg.TTLSeconds == core.TTLInfinite {
 		ttlText = "永久有效（无限期）"
 	}
-	return fmt.Sprintf("> - 作用域：%d\n> - 哈希算法：%s（%s）\n> - Prehash：%s（%s）\n> - 密钥信任：%s（%s）\n> - 重放保护：%s（%s）\n> - 有效期：%s\n> - 外部兼容：%s\n",
-		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, pre, cfg.Prehash, trust, cfg.KeyTrust, replay, cfg.Replay, ttlText, ext)
+	return fmt.Sprintf("> - 作用域：%d\n> - 哈希算法：%s（%s）\n> - Prehash：%s（%s）\n> - 密钥信任：%s（%s）\n> - 重放保护：%s（%s）\n> - 有效期：%s\n> - 外部兼容：%s\n> - 文件名签名：%s\n",
+		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, pre, cfg.Prehash, trust, cfg.KeyTrust, replay, cfg.Replay, ttlText, ext, fileSigned)
 }
 
 func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) string {
@@ -571,6 +576,7 @@ func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) st
 		{"签名设置 密钥信任 ", "签名设置 密钥信任 严格|首次信任|宽松", "验签时的公钥信任策略"},
 		{"签名设置 重放保护 ", "签名设置 重放保护 开启|关闭", "同一签名只能成功使用一次"},
 		{"签名设置 外部兼容 ", "签名设置 外部兼容 独立|兼容", "兼容=标准原始 .sig + SPKI PEM .pub"},
+		{"签名设置 文件名签名 ", "签名设置 文件名签名 纳入|不纳入", "不纳入后改名仍可通过，内容/媒体类型仍校验"},
 		{"签名设置 有效期 ", "签名设置 有效期 24h|无限", "自定义 30m/2h/7d/1w 等，或 无限（永久有效）"},
 	}
 	for i, it := range items {
@@ -958,6 +964,16 @@ func handleSettings(ctx *zero.Ctx, rest string) {
 			return
 		}
 		cfg.ExternalCompat = mode
+	case "文件名签名", "文件名", "filename", "filename_signed":
+		if !needArg(2) {
+			return
+		}
+		fm, ferr := core.NormalizeFileNameSigned(fields[1])
+		if ferr != nil {
+			replyError(ctx, "%v", ferr)
+			return
+		}
+		cfg.FileNameSigned = fm
 	default:
 		reply(ctx, "无法识别的设置项。发送「签名设置」查看全部选项和示例。")
 		return
@@ -1266,34 +1282,36 @@ func limitForMode(mode string) int64 {
 // ---------- 签名 ----------
 
 type signJob struct {
-	mode       string
-	hashAlg    string
-	prehash    string
-	ttlSecond  int64
-	external   bool
-	signerUID  int64
-	signerName string
-	groupID    int64
-	groupName  string
+	mode            string
+	hashAlg         string
+	prehash         string
+	ttlSecond       int64
+	external        bool
+	signerUID       int64
+	signerName      string
+	groupID         int64
+	groupName       string
+	excludeFileName bool
 }
 
 const pendingSignTTL = 10 * time.Minute
 
 type pendingSign struct {
-	Key        string
-	ScopeID    int64
-	UID        int64
-	KeyID      string
-	Mode       string
-	HashAlg    string
-	Prehash    string
-	TTLSeconds int64
-	External   bool
-	SignerUID  int64
-	SignerName string
-	GroupID    int64
-	GroupName  string
-	CreatedAt  time.Time
+	Key             string
+	ScopeID         int64
+	UID             int64
+	KeyID           string
+	Mode            string
+	HashAlg         string
+	Prehash         string
+	TTLSeconds      int64
+	External        bool
+	SignerUID       int64
+	SignerName      string
+	GroupID         int64
+	GroupName       string
+	ExcludeFileName bool
+	CreatedAt       time.Time
 }
 
 var (
@@ -1452,7 +1470,7 @@ func handlePendingSignUpload(ctx *zero.Ctx) {
 	job := signJob{
 		mode: pending.Mode, hashAlg: pending.HashAlg, prehash: pending.Prehash, ttlSecond: pending.TTLSeconds,
 		external: pending.External, signerUID: pending.SignerUID, signerName: pending.SignerName,
-		groupID: pending.GroupID, groupName: pending.GroupName,
+		groupID: pending.GroupID, groupName: pending.GroupName, excludeFileName: pending.ExcludeFileName,
 	}
 	alg, _ := core.Lookup(rec.Algorithm)
 	algName := rec.Algorithm
@@ -1536,6 +1554,7 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 			ScopeID: scopeIDForCtx(ctx), UID: uid, KeyID: rec.KeyID, Mode: mode,
 			HashAlg: cfg.HashAlg, Prehash: cfg.Prehash, TTLSeconds: cfg.TTLSeconds, External: external,
 			SignerUID: signerUID, SignerName: signerName, GroupID: groupID, GroupName: groupName,
+			ExcludeFileName: cfg.FileNameSigned == core.FileNameSignedExclude,
 		})
 		alg, _ := core.Lookup(rec.Algorithm)
 		algName := rec.Algorithm
@@ -1575,7 +1594,8 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 	fileName := cleanFileName(att.Filename)
 	mediaType := normalizeAttachmentMediaType(att)
 	job := signJob{mode: mode, hashAlg: cfg.HashAlg, prehash: cfg.Prehash, ttlSecond: cfg.TTLSeconds, external: external,
-		signerUID: signerUID, signerName: signerName, groupID: groupID, groupName: groupName}
+		signerUID: signerUID, signerName: signerName, groupID: groupID, groupName: groupName,
+		excludeFileName: cfg.FileNameSigned == core.FileNameSignedExclude}
 	alg, _ := core.Lookup(rec.Algorithm)
 	algName := rec.Algorithm
 	if alg != nil {
@@ -1619,6 +1639,7 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 		FileName: fileName, ContentType: mediaType, FileSize: size, Digest: digest,
 		IssuedAt: now, ExpiresAt: expiresAt, Nonce: nonce,
 		SignerUID: job.signerUID, SignerName: job.signerName, SignGroupID: job.groupID, SignGroupName: job.groupName,
+		ExcludeFileName: job.excludeFileName,
 	}
 	var env *core.Envelope
 	if job.mode == core.ModeExternal {
@@ -1633,6 +1654,10 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 			env, err = core.SignExternal(rec, fileName, mediaType, job.hashAlg, data, now, expiresAt, nonce)
 			if err == nil && env != nil {
 				env.SignerUID, env.SignerName, env.SignGroupID, env.SignGroupName = params.SignerUID, params.SignerName, params.SignGroupID, params.SignGroupName
+				if params.ExcludeFileName {
+					f := false
+					env.FileNameSigned = &f
+				}
 			}
 		}()
 		if err != nil {
@@ -2428,8 +2453,14 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 		return false
 	}
 	if !res.MetadataMatch {
-		reply(ctx, fmt.Sprintf("验签失败：文件元数据（文件名/媒体类型）与签入的元数据不一致。\n%s\n签名时元数据：文件名=%s，媒体类型=%s\n本次上传：文件名=%s，媒体类型=%s\n\n内容摘要相同，但元数据不在签名保护范围内则拒绝通过。临时缓存已删除。",
-			common, orNone(env.FileName), orNone(env.ContentType), job.actualName, job.mediaType))
+		signedMeta := fmt.Sprintf("签名时元数据：文件名=%s，媒体类型=%s", orNone(env.FileName), orNone(env.ContentType))
+		extra := "内容摘要相同，但元数据不在签名保护范围内则拒绝通过。"
+		if !env.IsFileNameSigned() {
+			signedMeta = fmt.Sprintf("签名时元数据：文件名不纳入签名范围（原文件名=%s），媒体类型=%s", orNone(env.FileName), orNone(env.ContentType))
+			extra = "本次媒体类型与签名不一致，拒绝通过（文件名已设置不纳入签名范围，不参与比对）。"
+		}
+		reply(ctx, fmt.Sprintf("验签失败：文件元数据（文件名/媒体类型）与签入的元数据不一致。\n%s\n%s\n本次上传：文件名=%s，媒体类型=%s\n\n%s临时缓存已删除。",
+			common, signedMeta, job.actualName, job.mediaType, extra))
 		return false
 	}
 	if !res.CryptoValid {

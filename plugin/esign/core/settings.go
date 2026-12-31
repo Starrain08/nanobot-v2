@@ -24,6 +24,9 @@ const (
 
 	ExternalIndependent = "independent" // 独立：仅本插件可验签的自定义信封
 	ExternalCompatible  = "compatible"  // 兼容：输出标准 detached 签名 + SPKI PEM 公钥，可外部验证
+
+	FileNameSignedInclude = "include" // 文件名纳入签名范围（默认）
+	FileNameSignedExclude = "exclude" // 文件名不纳入签名范围：改名不改内容仍可通过
 )
 
 // ScopeSettings 是群聊/私聊作用域内的签名安全设置。
@@ -34,6 +37,7 @@ type ScopeSettings struct {
 	Replay         string `json:"replay,omitempty"`
 	TTLSeconds     int64  `json:"ttl_seconds,omitempty"`
 	ExternalCompat string `json:"external_compat,omitempty"`
+	FileNameSigned string `json:"filename_signed,omitempty"`
 }
 
 // DefaultScopeSettings 返回默认设置。
@@ -45,6 +49,19 @@ func DefaultScopeSettings() ScopeSettings {
 		Replay:         ReplayStrict,
 		TTLSeconds:     DefaultTTLSeconds,
 		ExternalCompat: ExternalIndependent,
+		FileNameSigned: FileNameSignedInclude,
+	}
+}
+
+// NormalizeFileNameSigned 规范化「文件名是否纳入签名范围」设置。
+func NormalizeFileNameSigned(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "include", "纳入", "包含", "开启", "on", "true", "是":
+		return FileNameSignedInclude, nil
+	case "exclude", "不纳入", "不包含", "排除", "关闭", "off", "false", "否":
+		return FileNameSignedExclude, nil
+	default:
+		return "", fmt.Errorf("不支持的文件名签名选项 %q（可选：纳入 / 不纳入）", s)
 	}
 }
 
@@ -136,7 +153,15 @@ func (s *ScopeSettings) Normalize() error {
 			return err
 		}
 	}
-	s.HashAlg, s.Prehash, s.KeyTrust, s.Replay, s.TTLSeconds, s.ExternalCompat = h, pre, trust, replay, ttl, compatMode
+	fileNameSigned, err := NormalizeFileNameSigned(s.FileNameSigned)
+	if err != nil {
+		if strings.TrimSpace(s.FileNameSigned) == "" {
+			fileNameSigned = def.FileNameSigned
+		} else {
+			return err
+		}
+	}
+	s.HashAlg, s.Prehash, s.KeyTrust, s.Replay, s.TTLSeconds, s.ExternalCompat, s.FileNameSigned = h, pre, trust, replay, ttl, compatMode, fileNameSigned
 	return nil
 }
 
