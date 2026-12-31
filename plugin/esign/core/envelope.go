@@ -56,6 +56,11 @@ type Envelope struct {
 	IssuedAt          int64  `json:"issued_at,omitempty"`
 	ExpiresAt         int64  `json:"expires_at,omitempty"`
 	Nonce             string `json:"nonce,omitempty"`
+	// 签名溯源信息（可选；独立模式下纳入元数据签名保护）。
+	SignerUID     int64  `json:"signer_uid,omitempty"`
+	SignerName    string `json:"signer_name,omitempty"`
+	SignGroupID   int64  `json:"sign_group_id,omitempty"`
+	SignGroupName string `json:"sign_group_name,omitempty"`
 }
 
 // SignatureRecord 是机器人服务端保存的签名索引项。
@@ -93,6 +98,10 @@ type signedManifest struct {
 	IssuedAt       int64  `json:"issued_at"`
 	ExpiresAt      int64  `json:"expires_at"`
 	Nonce          string `json:"nonce"`
+	SignerUID      int64  `json:"signer_uid,omitempty"`
+	SignerName     string `json:"signer_name,omitempty"`
+	SignGroupID    int64  `json:"sign_group_id,omitempty"`
+	SignGroupName  string `json:"sign_group_name,omitempty"`
 }
 
 // ManifestBytes 返回 v2 规范化元数据清单的确定性 JSON 字节。
@@ -112,6 +121,10 @@ func (e *Envelope) ManifestBytes() []byte {
 		IssuedAt:       e.IssuedAt,
 		ExpiresAt:      e.ExpiresAt,
 		Nonce:          e.Nonce,
+		SignerUID:      e.SignerUID,
+		SignerName:     e.SignerName,
+		SignGroupID:    e.SignGroupID,
+		SignGroupName:  e.SignGroupName,
 	}
 	raw, _ := json.Marshal(&m)
 	return raw
@@ -233,6 +246,8 @@ func (e *Envelope) Normalize() {
 	e.SHA256 = strings.ToLower(strings.TrimSpace(e.SHA256))
 	e.Digest = strings.ToLower(strings.TrimSpace(e.Digest))
 	e.Nonce = strings.ToLower(strings.TrimSpace(e.Nonce))
+	e.SignerName = strings.TrimSpace(e.SignerName)
+	e.SignGroupName = strings.TrimSpace(e.SignGroupName)
 	if e.HashAlg == "" {
 		e.HashAlg = HashSHA256
 	}
@@ -360,18 +375,22 @@ func RandomNonce() (string, error) {
 
 // SignParams 是 v2 签名所需的全部内容与元数据。
 type SignParams struct {
-	Key         *KeyRecord
-	Mode        string
-	Prehash     string
-	HashAlg     string
-	FileName    string
-	ContentType string
-	FileSize    int64
-	Digest      string // hash 模式必填；file 模式可不填由 data 计算
-	Data        []byte // file 模式必填（整文件模式需要完整文件字节）
-	IssuedAt    int64
-	ExpiresAt   int64
-	Nonce       string
+	Key           *KeyRecord
+	Mode          string
+	Prehash       string
+	HashAlg       string
+	FileName      string
+	ContentType   string
+	FileSize      int64
+	Digest        string // hash 模式必填；file 模式可不填由 data 计算
+	Data          []byte // file 模式必填（整文件模式需要完整文件字节）
+	IssuedAt      int64
+	ExpiresAt     int64
+	Nonce         string
+	SignerUID     int64
+	SignerName    string
+	SignGroupID   int64
+	SignGroupName string
 }
 
 // SignArtifact 生成 v2 信封：元数据清单 + 内容摘要 + 时间/nonce 全部纳入签名保护。
@@ -419,6 +438,10 @@ func SignArtifact(p SignParams) (*Envelope, error) {
 		IssuedAt:       p.IssuedAt,
 		ExpiresAt:      p.ExpiresAt,
 		Nonce:          strings.ToLower(p.Nonce),
+		SignerUID:      p.SignerUID,
+		SignerName:     p.SignerName,
+		SignGroupID:    p.SignGroupID,
+		SignGroupName:  p.SignGroupName,
 	}
 	if mode == ModeFile {
 		if len(p.Data) == 0 {

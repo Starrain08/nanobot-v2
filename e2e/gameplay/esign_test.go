@@ -783,8 +783,12 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 							Label string `json:"label"`
 						} `json:"render_data"`
 						Action struct {
-							Type int    `json:"type"`
-							Data string `json:"data"`
+							Type       int    `json:"type"`
+							Data       string `json:"data"`
+							Permission struct {
+								Type           int      `json:"type"`
+								SpecifyUserIDs []string `json:"specify_user_ids"`
+							} `json:"permission"`
 						} `json:"action"`
 					} `json:"buttons"`
 				} `json:"rows"`
@@ -845,8 +849,11 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 			if btn.Action.Type != 1 {
 				t.Fatalf("按钮 %q 应为回调按钮 action.type=1，实际 %d", btn.RenderData.Label, btn.Action.Type)
 			}
-			if !strings.HasPrefix(btn.Action.Data, "esign:") {
-				t.Fatalf("按钮 %q 回调数据应以 esign: 开头: %q", btn.RenderData.Label, btn.Action.Data)
+			if !strings.HasPrefix(btn.Action.Data, "esign:") || !strings.HasSuffix(btn.Action.Data, ":"+fmt.Sprint(h.uid(user))) {
+				t.Fatalf("按钮 %q 回调数据应以 esign: 开头并绑定触发者 UID: %q", btn.RenderData.Label, btn.Action.Data)
+			}
+			if btn.Action.Permission.Type != 0 || len(btn.Action.Permission.SpecifyUserIDs) != 1 || btn.Action.Permission.SpecifyUserIDs[0] != user {
+				t.Fatalf("按钮 %q 应仅允许触发者 %q 点击，实际 permission=%+v", btn.RenderData.Label, user, btn.Action.Permission)
 			}
 		}
 	}
@@ -868,6 +875,10 @@ func TestEsignHelpUsesMarkdownCommandInputs(t *testing.T) {
 
 func esignClickButton(t *testing.T, h *harness, group, user, data, want string) string {
 	t.Helper()
+	// 新按钮 data 形如 esign:<action>:<ownerUID>；旧测试传入 action 时自动补上点击者 UID。
+	if strings.HasPrefix(data, "esign:") && strings.Count(data, ":") == 1 {
+		data = fmt.Sprintf("%s:%d", data, h.uid(user))
+	}
 	h.n++
 	raw, err := json.Marshal(map[string]interface{}{
 		"id": fmt.Sprintf("EVT_ESCB%d", h.n), "op": 0, "s": h.n, "t": "INTERACTION_CREATE",
@@ -1289,6 +1300,213 @@ func TestEsignCommandFirstAndBatchVerify(t *testing.T) {
 	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
 	if !strings.Contains(got, "b.png") {
 		t.Fatalf("second sig should match remaining b.png: %q", got)
+	}
+	waitTempClean(t)
+}
+
+// esignCollectRawUntil 与 esignCollectUntil 相同，但同时返回每条原始发送消息，便于断言按钮/键盘。
+func esignCollectRawUntil(t *testing.T, h *harness, want string, timeout time.Duration) (string, [][]byte) {
+	t.Helper()
+	var out []string
+	var raws [][]byte
+	matched := false
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		if matched {
+			select {
+			case r := <-h.fp.Sent:
+				raws = append(raws, append([]byte(nil), r.Body...))
+				if s := esignBodyText(r.Body); s != "" {
+					out = append(out, s)
+				}
+				continue
+			case <-time.After(350 * time.Millisecond):
+				return strings.Join(out, "\n---\n"), raws
+			}
+		}
+		select {
+		case r := <-h.fp.Sent:
+			raws = append(raws, append([]byte(nil), r.Body...))
+			s := esignBodyText(r.Body)
+			if s == "" {
+				continue
+			}
+			out = append(out, s)
+			if strings.Contains(s, want) {
+				matched = true
+			}
+		case <-deadline.C:
+			t.Fatalf("等待包含 %q 的回复超时，已收到：\n%s", want, strings.Join(out, "\n---\n"))
+		}
+	}
+}
+
+// 命令优先的签名流程、仅触发者文件生效、按钮仅触发者点击、验签结果签名者信息按钮
+// （群聊签名显示群信息；私聊签名只显示签名者信息不显示群聊信息）。
+func TestEsignCommandFirstSignAndSignerInfo(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_SIGNINFO_" + suffix
+	userA := "U_ESIGN_SA_" + suffix
+	userB := "U_ESIGN_SB_" + suffix
+	now := time.Now().Unix()
+
+	aData := []byte("command-first sign source A")
+	cData := []byte("command-first sign source C (second file)")
+	pData := []byte("private signing provenance payload")
+	uidA := h.uid(userA)
+
+	makeProvEnv := func(keyID, algID, fileName, mediaType string, data []byte, groupID int64, groupName string) (*core.Envelope, string, string) {
+		alg, _ := core.Lookup(algID)
+		pub, priv, err := alg.KeyGen()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := &core.KeyRecord{KeyID: keyID, OwnerUID: 999, Algorithm: alg.ID,
+			PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv)}
+		digest, size, _ := core.HashBytesWithAlg(data, core.HashSHA256)
+		nonce, _ := core.RandomNonce()
+		env, err := core.SignArtifact(core.SignParams{
+			Key: key, Mode: core.ModeHash, Prehash: core.PrehashLegacy, HashAlg: core.HashSHA256,
+			FileName: fileName, ContentType: mediaType, FileSize: size, Digest: digest,
+			IssuedAt: now, ExpiresAt: now + 3600, Nonce: nonce,
+			SignerUID: uidA, SignerName: "签名者甲", SignGroupID: groupID, SignGroupName: groupName,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigBytes, _ := base64.StdEncoding.DecodeString(env.Signature)
+		return env, core.Fingerprint(pub), core.SigIDFromSignature(sigBytes)
+	}
+	envA, fpA, sigIDA := makeProvEnv("K333333333333", "ed25519", "a.txt", "file", aData, 123456789, "签名测试群")
+	envP, fpP, sigIDP := makeProvEnv("K444444444444", "ed25519", "p.txt", "file", pData, 0, "")
+	sigA, _ := core.MarshalEnvelope(envA)
+	sigP, _ := core.MarshalEnvelope(envP)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a.txt":
+			_, _ = w.Write(aData)
+		case "/c.txt":
+			_, _ = w.Write(cData)
+		case "/p.txt":
+			_, _ = w.Write(pData)
+		case "/a.sig":
+			_, _ = w.Write(sigA)
+		case "/p.sig":
+			_, _ = w.Write(sigP)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	attA := esignAttachment{ContentType: "file", Filename: "a.txt", URL: srv.URL + "/a.txt", Size: len(aData)}
+	attC := esignAttachment{ContentType: "file", Filename: "c.txt", URL: srv.URL + "/c.txt", Size: len(cData)}
+	attP := esignAttachment{ContentType: "file", Filename: "p.txt", URL: srv.URL + "/p.txt", Size: len(pData)}
+	sigAttA := esignAttachment{ContentType: "file", Filename: "a.sig", URL: srv.URL + "/a.sig", Size: len(sigA)}
+	sigAttP := esignAttachment{ContentType: "file", Filename: "p.sig", URL: srv.URL + "/p.sig", Size: len(sigP)}
+
+	// 准备密钥并生成信任外部公钥。
+	got := esignSayWait(t, h, group, userA, "签名密钥生成 ed25519 命令优先签名", nil, "签名密钥已生成")
+	ownKeyID := keyIDRE.FindString(got)
+	if ownKeyID == "" {
+		t.Fatalf("no own key id: %q", got)
+	}
+	esignSayWait(t, h, group, userA, "签名设置 信任指纹 "+fpA+" K333333333333", nil, "已信任公钥指纹")
+	esignSayWait(t, h, group, userA, "签名设置 信任指纹 "+fpP+" K444444444444", nil, "已信任公钥指纹")
+
+	// 1) 先发送「文件签名 <密钥编号>」（不带附件）→ 进入等待待签文件状态。
+	esignFeed(t, h, group, userA, "文件签名 "+ownKeyID, nil)
+	got = esignCollectUntil(t, h, "已进入文件签名流程", 10*time.Second)
+	for _, want := range []string{ownKeyID, "请上传需要签名的原文件", "最多 20 个", ".sig"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("command-first sign prompt missing %q: %q", want, got)
+		}
+	}
+
+	// 2) 非触发者 userB 上传文件：不得被当作 A 的待签文件。
+	esignFeed(t, h, group, userB, "", []esignAttachment{attC})
+	select {
+	case r := <-h.fp.Sent:
+		t.Fatalf("非触发者上传的文件不应触发签名流程: %s", string(r.Body))
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	// 3) 触发者 userA 上传两个文件（无指令）→ 确认并批量签名。
+	esignFeed(t, h, group, userA, "", []esignAttachment{attA, attC})
+	got = esignCollectUntil(t, h, "c.txt", 30*time.Second)
+	for _, want := range []string{"已确认待签文件 2 个", "a.txt", "c.txt", "签名成功", "[media]"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("command-first sign result missing %q: %q", want, got)
+		}
+	}
+	if strings.Count(got, "签名成功") != 2 {
+		t.Fatalf("应返回两个签名成功结果: %q", got)
+	}
+	waitTempClean(t)
+
+	// 4) 验签等待期间，非触发者 B 上传源文件也不得被当作 A 的待验签文件。
+	esignFeed(t, h, group, userA, "文件验签", nil)
+	got = esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	esignFeed(t, h, group, userB, "", []esignAttachment{attC})
+	select {
+	case r := <-h.fp.Sent:
+		t.Fatalf("非触发者上传的文件不应进入验签等待流程: %s", string(r.Body))
+	case <-time.After(500 * time.Millisecond):
+	}
+	esignFeed(t, h, group, userA, "", []esignAttachment{attA})
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	if !strings.Contains(got, "已确认待验签文件") || !strings.Contains(got, "a.txt") {
+		t.Fatalf("trigger user source should be confirmed: %q", got)
+	}
+
+	// 5) 上传 .sig，验签结果带「查看签名者信息」按钮；按钮仅触发者可点。
+	esignFeed(t, h, group, userA, "", []esignAttachment{sigAttA})
+	got, raws := esignCollectRawUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "验签通过") {
+		t.Fatalf("verify result missing pass: %q", got)
+	}
+	btnData := fmt.Sprintf("esign:signer:%d:%s", uidA, sigIDA)
+	foundBtn := false
+	for _, raw := range raws {
+		s := string(raw)
+		if strings.Contains(s, "查看签名者信息") && strings.Contains(s, btnData) && strings.Contains(s, `"specify_user_ids":["`+userA+`"]`) {
+			foundBtn = true
+		}
+	}
+	if !foundBtn {
+		t.Fatalf("验签结果应附带仅触发者可点的签名者信息按钮 data=%s，raws=%s", btnData, raws)
+	}
+	// 非触发者 B 点击：服务端拒绝（平台侧还有 permission.type=0 限制）。
+	got = esignClickButton(t, h, group, userB, btnData, "无权操作")
+	if !strings.Contains(got, "无权操作") || strings.Contains(got, "签名者：") {
+		t.Fatalf("non-owner should be denied signer info: %q", got)
+	}
+	// 触发者 A 点击：显示签名者信息与签名所在群聊信息。
+	got = esignClickButton(t, h, group, userA, btnData, "签名者信息")
+	for _, want := range []string{"# 签名者信息", "签名者：签名者甲", "签名者 UID", "K333333333333", "a.txt", "签名所在群聊：签名测试群（群 ID：123456789）"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("signer info missing %q: %q", want, got)
+		}
+	}
+
+	// 6) 私聊来源的签名（SignGroupID=0）：只显示签名者信息，不显示群聊信息。
+	esignFeed(t, h, group, userA, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	esignFeed(t, h, group, userA, "", []esignAttachment{attP})
+	esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	esignFeed(t, h, group, userA, "", []esignAttachment{sigAttP})
+	_, _ = esignCollectRawUntil(t, h, "验签通过", 30*time.Second)
+	btnDataP := fmt.Sprintf("esign:signer:%d:%s", uidA, sigIDP)
+	got = esignClickButton(t, h, group, userA, btnDataP, "签名者信息")
+	if !strings.Contains(got, "签名者：签名者甲") || !strings.Contains(got, "K444444444444") || !strings.Contains(got, "p.txt") {
+		t.Fatalf("private provenance signer info missing fields: %q", got)
+	}
+	for _, forbidden := range []string{"签名所在群聊", "群 ID", "群聊："} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("私聊签名不应显示群聊信息 %q: %q", forbidden, got)
+		}
 	}
 	waitTempClean(t)
 }

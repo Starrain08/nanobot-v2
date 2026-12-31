@@ -630,3 +630,50 @@ func TestInfiniteValidityAndCustomTTLParsing(t *testing.T) {
 		t.Fatalf("infinite used record should not be pruned: already=%v err=%v", already, err)
 	}
 }
+
+// 签名者/签名群聊溯源信息纳入独立模式元数据签名保护。
+func TestSignerProvenanceSigned(t *testing.T) {
+	alg, _ := Lookup("ed25519")
+	pub, priv, err := alg.KeyGen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := &KeyRecord{KeyID: "K0123456789AB", OwnerUID: 42, Algorithm: alg.ID,
+		PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv)}
+	data := []byte("provenance signed payload")
+	digest, size, _ := HashBytesWithAlg(data, HashSHA256)
+	now := time.Now().Unix()
+	env, err := SignArtifact(SignParams{
+		Key: key, Mode: ModeHash, Prehash: PrehashLegacy, HashAlg: HashSHA256,
+		FileName: "prov.txt", ContentType: "text/plain", FileSize: size, Digest: digest,
+		IssuedAt: now, ExpiresAt: now + 3600, Nonce: "0123456789abcdef0123456789abcdef",
+		SignerUID: 42, SignerName: "签名者甲", SignGroupID: 123456789, SignGroupName: "测试签名群",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.SignerUID != 42 || env.SignerName != "签名者甲" || env.SignGroupID != 123456789 || env.SignGroupName != "测试签名群" {
+		t.Fatalf("provenance fields not stored: %+v", env)
+	}
+	if !strings.Contains(string(env.ManifestBytes()), `"signer_name":"签名者甲"`) {
+		t.Fatalf("manifest missing provenance: %s", env.ManifestBytes())
+	}
+	res, err := VerifyArtifact(env, nil, digest, size, "prov.txt", "text/plain")
+	if err != nil || !res.CryptoValid {
+		t.Fatalf("verify provenance envelope: %+v err=%v", res, err)
+	}
+	// 篡改签名者或群聊信息：元数据签名必须失败。
+	for name, mutate := range map[string]func(*Envelope){
+		"signer_name": func(e *Envelope) { e.SignerName = "冒充者" },
+		"signer_uid":  func(e *Envelope) { e.SignerUID = 99 },
+		"group_id":    func(e *Envelope) { e.SignGroupID = 1 },
+		"group_name":  func(e *Envelope) { e.SignGroupName = "别的群" },
+	} {
+		bad := *env
+		mutate(&bad)
+		res, err := VerifyArtifact(&bad, nil, digest, size, "prov.txt", "text/plain")
+		if err != nil || res.CryptoValid {
+			t.Fatalf("tampered %s should fail: %+v err=%v", name, res, err)
+		}
+	}
+}

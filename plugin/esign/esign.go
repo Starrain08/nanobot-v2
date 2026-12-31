@@ -138,6 +138,8 @@ func init() {
 		},
 	}
 	engine.On("message", isEsignCommand).SetBlock(true).Handle(dispatch)
+	// 先发「文件签名/整文件签名」指令后进入等待待签文件状态：仅触发者上传的下一条附件消息会被签名。
+	engine.On("message", isEsignPendingSignUpload).SetBlock(true).Handle(handlePendingSignUpload)
 	// 先发「文件验签」指令后进入等待原文件状态：下一条带普通附件的消息作为待验签原文件。
 	engine.On("message", isEsignSourceUpload).SetBlock(true).Handle(handleSourceUpload)
 	// 收到上传的 .sig（一个或多个）后与已确认原文件批量校对；此步无需指令。
@@ -281,6 +283,14 @@ func markdownReply(text string) string {
 	return b.String()
 }
 
+// replyWithSignerButton 发送验签结果 Markdown，并附带仅触发验签用户可点击的「查看签名者信息」按钮。
+func replyWithSignerButton(ctx *zero.Ctx, text string, ownerUID int64, sigID string) {
+	md := nb.MarkdownSegment(markdownReply(text))
+	btn := callbackButton(ctx, ownerUID, "查看签名者信息", "signer", sigID)
+	kb := nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{{Buttons: []nb.Button{btn}}}}}
+	ctx.SendChain(md, nb.KeyboardSegment(kb))
+}
+
 func replyError(ctx *zero.Ctx, format string, args ...interface{}) {
 	reply(ctx, "【签名插件】"+fmt.Sprintf(format, args...))
 }
@@ -394,18 +404,42 @@ func cmdInputTag(text, show string) string {
 	return `<qqbot-cmd-input text="` + url.QueryEscape(text) + `" show="` + url.QueryEscape(show) + `" reference="false" />`
 }
 
-func navKeyboard() nb.Keyboard {
+// userPermission 返回「仅指定用户」可点击的按钮权限（指定触发者 openid）。
+func userPermission(ctx *zero.Ctx, uid int64) *nb.Permission {
+	if ctx != nil && ctx.Event != nil {
+		if bot, ok := nb.BotOf(ctx.Event.SelfID); ok {
+			if oid, ok := bot.IDs().OID(uid); ok && strings.TrimSpace(oid) != "" {
+				return &nb.Permission{Type: 0, SpecifyUserIDs: []string{oid}}
+			}
+		}
+	}
+	// 拿不到 openid 时降级为仅管理员可点，避免对所有群员开放。
+	return &nb.Permission{Type: 1}
+}
+
+// callbackButton 构造仅 ownerUID 可点击的回调按钮，data 中带 ownerUID 供服务端二次校验。
+func callbackButton(ctx *zero.Ctx, ownerUID int64, label, action, extra string) nb.Button {
+	data := fmt.Sprintf("esign:%s:%d", action, ownerUID)
+	if extra != "" {
+		data += ":" + extra
+	}
+	btn := nb.CallbackButton(label, data)
+	btn.Action.Permission = userPermission(ctx, ownerUID)
+	return btn
+}
+
+func navKeyboard(ctx *zero.Ctx) nb.Keyboard {
+	owner := ctx.Event.UserID
 	return nb.Keyboard{Content: &nb.KeyboardContent{Rows: []nb.Row{
-		{Buttons: []nb.Button{nb.CallbackButton("签名设置", "esign:settings"), nb.CallbackButton("签名算法", "esign:algorithms")}},
-		{Buttons: []nb.Button{nb.CallbackButton("签名帮助", "esign:help")}},
+		{Buttons: []nb.Button{callbackButton(ctx, owner, "签名设置", "settings", ""), callbackButton(ctx, owner, "签名算法", "algorithms", "")}},
+		{Buttons: []nb.Button{callbackButton(ctx, owner, "签名帮助", "help", "")}},
 	}}}
 }
 
-// sendMarkdownNav 发送带快捷回调按钮的 Markdown（普通消息回复）。
+// sendMarkdownNav 发送带快捷回调按钮的 Markdown（普通消息回复）；按钮仅触发者本人可点。
 func sendMarkdownNav(ctx *zero.Ctx, md string) {
 	if ctx.Event.GroupID != 0 {
-		kb := navKeyboard()
-		ctx.SendChain(nb.MarkdownSegment(md), nb.KeyboardSegment(kb))
+		ctx.SendChain(nb.MarkdownSegment(md), nb.KeyboardSegment(navKeyboard(ctx)))
 		return
 	}
 	ctx.SendChain(nb.MarkdownSegment(md))
@@ -419,8 +453,7 @@ func sendMarkdownEvent(ctx *zero.Ctx, outerID, md string) {
 	}
 	segs = append(segs, nb.MarkdownSegment(md))
 	if ctx.Event.GroupID != 0 {
-		kb := navKeyboard()
-		segs = append(segs, nb.KeyboardSegment(kb))
+		segs = append(segs, nb.KeyboardSegment(navKeyboard(ctx)))
 		ctx.SendGroupMessage(ctx.Event.GroupID, segs)
 		return
 	}
@@ -590,7 +623,28 @@ func handleInteraction(ctx *zero.Ctx) {
 	if !ok || !strings.HasPrefix(hit.Data, "esign:") {
 		return
 	}
-	action := strings.TrimPrefix(hit.Data, "esign:")
+	rest := strings.TrimPrefix(hit.Data, "esign:")
+	parts := strings.Split(rest, ":")
+	if len(parts) == 0 || parts[0] == "" {
+		return
+	}
+	action := parts[0]
+	extra := ""
+	if len(parts) >= 2 {
+		ownerUID, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || ownerUID == 0 {
+			sendMarkdownEvent(ctx, hit.EventID, "# 按钮参数无效\n\n请重新发送对应指令。")
+			return
+		}
+		// 服务端二次校验：按钮仅指令触发者本人可点击（平台侧同时有 permission.type=0 限制）。
+		if ctx.Event.UserID != ownerUID {
+			sendMarkdownEvent(ctx, hit.EventID, "# 无权操作\n\n这些按钮仅指令触发者本人可以点击。")
+			return
+		}
+		if len(parts) >= 3 {
+			extra = strings.Join(parts[2:], ":")
+		}
+	}
 	switch action {
 	case "settings":
 		scope := scopeIDForCtx(ctx)
@@ -604,9 +658,64 @@ func handleInteraction(ctx *zero.Ctx) {
 		sendAlgorithms(ctx, hit.EventID)
 	case "help":
 		sendMarkdownEvent(ctx, hit.EventID, helpMarkdown())
+	case "signer":
+		if extra == "" {
+			sendMarkdownEvent(ctx, hit.EventID, "# 签名信息不可用\n\n缺少签名编号。")
+			return
+		}
+		rec, found, err := getStore().GetSignature(core.NormalizeSigID(extra))
+		if err != nil {
+			sendMarkdownEvent(ctx, hit.EventID, "读取签名信息失败："+err.Error())
+			return
+		}
+		if !found {
+			sendMarkdownEvent(ctx, hit.EventID, "# 签名信息不可用\n\n找不到对应签名记录，可能已过期或已被清理。")
+			return
+		}
+		sendMarkdownEvent(ctx, hit.EventID, signerInfoMarkdown(rec))
 	default:
 		sendMarkdownEvent(ctx, hit.EventID, "未知按钮操作，请重新发送「签名帮助」。")
 	}
+}
+
+// signerInfoMarkdown 展示签名者信息与签名所在群聊信息。
+func signerInfoMarkdown(rec *core.SignatureRecord) string {
+	env := &rec.Envelope
+	signerUID := env.SignerUID
+	signerName := env.SignerName
+	if signerUID == 0 {
+		signerUID = rec.OwnerUID
+	}
+	if signerName == "" {
+		signerName = "（未记录签名者昵称）"
+	}
+	algName := env.Algorithm
+	alg, _ := core.Lookup(env.Algorithm)
+	if alg != nil {
+		algName = alg.Display
+	}
+	var b strings.Builder
+	b.WriteString("# 签名者信息\n\n")
+	fmt.Fprintf(&b, "> - 签名者：%s\n", signerName)
+	if signerUID != 0 {
+		fmt.Fprintf(&b, "> - 签名者 UID：%d\n", signerUID)
+	}
+	fmt.Fprintf(&b, "> - 签名编号：%s\n", rec.SigID)
+	fmt.Fprintf(&b, "> - 算法：%s（%s）\n", algName, env.Algorithm)
+	fmt.Fprintf(&b, "> - 密钥编号：%s\n", orNone(env.KeyID))
+	fmt.Fprintf(&b, "> - 公钥指纹：%s\n", orNone(env.KeyFingerprint))
+	fmt.Fprintf(&b, "> - 签名文件：%s（%s）\n", orNone(env.FileName), orNone(env.ContentType))
+	fmt.Fprintf(&b, "> - 签发时间：%s\n", fmtUnix(env.IssuedAt))
+	fmt.Fprintf(&b, "> - 过期时间：%s\n", fmtExpiry(env.ExpiresAt))
+	// 只有签名发生在群聊时才显示群聊信息；私聊签名只显示签名者信息。
+	if env.SignGroupID != 0 {
+		gname := env.SignGroupName
+		if gname == "" {
+			gname = "（未记录群名称）"
+		}
+		fmt.Fprintf(&b, "> - 签名所在群聊：%s（群 ID：%d）\n", gname, env.SignGroupID)
+	}
+	return b.String()
 }
 
 // ---------- 设置、信任与重放 ----------
@@ -1157,11 +1266,211 @@ func limitForMode(mode string) int64 {
 // ---------- 签名 ----------
 
 type signJob struct {
-	mode      string
-	hashAlg   string
-	prehash   string
-	ttlSecond int64
-	external  bool
+	mode       string
+	hashAlg    string
+	prehash    string
+	ttlSecond  int64
+	external   bool
+	signerUID  int64
+	signerName string
+	groupID    int64
+	groupName  string
+}
+
+const pendingSignTTL = 10 * time.Minute
+
+type pendingSign struct {
+	Key        string
+	ScopeID    int64
+	UID        int64
+	KeyID      string
+	Mode       string
+	HashAlg    string
+	Prehash    string
+	TTLSeconds int64
+	External   bool
+	SignerUID  int64
+	SignerName string
+	GroupID    int64
+	GroupName  string
+	CreatedAt  time.Time
+}
+
+var (
+	pendingSignMu sync.Mutex
+	pendingSigns  = map[string]*pendingSign{}
+)
+
+func cleanupPendingSignsLocked(now time.Time) {
+	for k, p := range pendingSigns {
+		if now.Sub(p.CreatedAt) > pendingSignTTL {
+			delete(pendingSigns, k)
+		}
+	}
+}
+
+func putPendingSign(p *pendingSign) {
+	pendingSignMu.Lock()
+	defer pendingSignMu.Unlock()
+	now := time.Now()
+	cleanupPendingSignsLocked(now)
+	p.Key = pendingKey(p.ScopeID, p.UID)
+	p.CreatedAt = now
+	pendingSigns[p.Key] = p
+}
+
+func getPendingSign(scope, uid int64) (*pendingSign, bool) {
+	pendingSignMu.Lock()
+	defer pendingSignMu.Unlock()
+	cleanupPendingSignsLocked(time.Now())
+	p, ok := pendingSigns[pendingKey(scope, uid)]
+	if !ok {
+		return nil, false
+	}
+	cp := *p
+	return &cp, true
+}
+
+func takePendingSign(scope, uid int64) (*pendingSign, bool) {
+	pendingSignMu.Lock()
+	defer pendingSignMu.Unlock()
+	cleanupPendingSignsLocked(time.Now())
+	k := pendingKey(scope, uid)
+	p, ok := pendingSigns[k]
+	if !ok {
+		return nil, false
+	}
+	delete(pendingSigns, k)
+	cp := *p
+	return &cp, true
+}
+
+// clearPendingFlows 用户在发起新的签名/验签指令时，清掉该用户旧的等待流程，避免旧状态误接收后续文件。
+func clearPendingFlows(scope, uid int64) {
+	_, _ = takePendingSign(scope, uid)
+	pendingMu.Lock()
+	k := pendingKey(scope, uid)
+	if p := pendingVerifies[k]; p != nil {
+		discardPendingLocked(p)
+		delete(pendingVerifies, k)
+	}
+	pendingMu.Unlock()
+}
+
+// captureSignerInfo 记录签名者与签名发生时的聊天来源。
+func captureSignerInfo(ctx *zero.Ctx) (uid int64, name string, gid int64, gname string) {
+	if ctx == nil || ctx.Event == nil {
+		return 0, "", 0, ""
+	}
+	uid = ctx.Event.UserID
+	name = strings.TrimSpace(string(ctx.CardOrNickName(uid)))
+	if name == "" && ctx.Event.Sender != nil {
+		name = strings.TrimSpace(ctx.Event.Sender.NickName)
+	}
+	gid = ctx.Event.GroupID
+	if gid != 0 {
+		gname = strings.TrimSpace(ctx.Event.RawEvent.Get("group_name").String())
+	}
+	if len([]rune(name)) > 80 {
+		name = string([]rune(name)[:80])
+	}
+	if len([]rune(gname)) > 80 {
+		gname = string([]rune(gname)[:80])
+	}
+	return
+}
+
+// isEsignPendingSignUpload 仅当当前用户自己发起过待签流程时才接收其上传的文件。
+func isEsignPendingSignUpload(ctx *zero.Ctx) bool {
+	if ctx == nil || ctx.Event == nil {
+		return false
+	}
+	if _, ok := parseCommand(ctx); ok {
+		return false
+	}
+	plain := strings.TrimSpace(textutil.Plain(ctx))
+	if strings.HasPrefix(plain, "/") {
+		return false
+	}
+	if _, ok := getPendingSign(scopeIDForCtx(ctx), ctx.Event.UserID); !ok {
+		return false
+	}
+	for _, a := range collectNonSigAttachments(ctx) {
+		if a.URL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func handlePendingSignUpload(ctx *zero.Ctx) {
+	scope := scopeIDForCtx(ctx)
+	uid := ctx.Event.UserID
+	pending, ok := getPendingSign(scope, uid)
+	if !ok {
+		return
+	}
+	sources := collectNonSigAttachments(ctx)
+	if len(sources) == 0 {
+		return
+	}
+	if len(sources) > maxBatchVerifyFiles {
+		replyError(ctx, "一次最多确认 %d 个待签文件（本次 %d 个），请分批发送。", maxBatchVerifyFiles, len(sources))
+		return
+	}
+	rec, exists, err := getStore().GetKey(pending.KeyID)
+	if err != nil {
+		replyError(ctx, "读取密钥失败：%v", err)
+		return
+	}
+	if !exists || rec.OwnerUID != uid {
+		replyError(ctx, "找不到属于你的签名密钥 %s，无法继续签名。请重新发送签名指令。", pending.KeyID)
+		return
+	}
+	limit := limitForMode(pending.Mode)
+	for _, a := range sources {
+		if err := checkContentAttachment(a); err != nil {
+			replyError(ctx, "%s：%v", cleanFileName(a.Filename), err)
+			return
+		}
+		if int64(a.Size) > limit {
+			replyError(ctx, "%s 文件过大：%d 字节（当前模式上限 %d MiB）。", cleanFileName(a.Filename), a.Size, limit>>20)
+			return
+		}
+	}
+	release, busy := tryStartJob(uid)
+	if release == nil {
+		replyError(ctx, "%s", busy)
+		return
+	}
+	pending, ok = takePendingSign(scope, uid)
+	if !ok || pending.KeyID != rec.KeyID {
+		release()
+		replyError(ctx, "待签任务已失效，请重新发送文件签名指令。")
+		return
+	}
+	job := signJob{
+		mode: pending.Mode, hashAlg: pending.HashAlg, prehash: pending.Prehash, ttlSecond: pending.TTLSeconds,
+		external: pending.External, signerUID: pending.SignerUID, signerName: pending.SignerName,
+		groupID: pending.GroupID, groupName: pending.GroupName,
+	}
+	alg, _ := core.Lookup(rec.Algorithm)
+	algName := rec.Algorithm
+	if alg != nil {
+		algName = alg.Display
+	}
+	reply(ctx, fmt.Sprintf("已确认待签文件 %d 个\n密钥编号：%s\n算法：%s（%s）\n签名模式：%s\n\n正在后台签名处理，完成后逐个返回签名结果与 .sig 附件。",
+		len(sources), rec.KeyID, algName, rec.Algorithm, modeDisplay(pending.Mode)))
+	recCopy := *rec
+	sourcesCopy := append([]nb.Attachment(nil), sources...)
+	go func() {
+		defer release()
+		for _, a := range sourcesCopy {
+			fileName := cleanFileName(a.Filename)
+			mediaType := normalizeAttachmentMediaType(a)
+			runSignJob(ctx, uid, &recCopy, job, a, fileName, mediaType)
+		}
+	}()
 }
 
 func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
@@ -1171,6 +1480,7 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 		replyError(ctx, "%v\n用法：文件签名 [密钥编号] [附件序号] [整文件] / 整文件签名 [密钥编号] [附件序号]", err)
 		return
 	}
+	clearPendingFlows(scopeIDForCtx(ctx), uid)
 	release, busy := tryStartJob(uid)
 	if release == nil {
 		replyError(ctx, "%s", busy)
@@ -1209,6 +1519,37 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 		replyError(ctx, "找不到属于你的签名密钥 %s。发送「签名密钥列表」查看自己的密钥。", keyID)
 		return
 	}
+	cfg, err := getStore().GetSettings(scopeIDForCtx(ctx))
+	if err != nil {
+		replyError(ctx, "读取签名设置失败：%v", err)
+		return
+	}
+	external := cfg.ExternalCompat == core.ExternalCompatible
+	mode := opts.mode
+	if external {
+		mode = core.ModeExternal
+	}
+	signerUID, signerName, groupID, groupName := captureSignerInfo(ctx)
+	// 先发送签名指令（未附带/引用文件）：进入等待待签文件状态，下一步该用户上传的文件会被签名。
+	if !opts.hasIdx && len(collectNonSigAttachments(ctx)) == 0 {
+		putPendingSign(&pendingSign{
+			ScopeID: scopeIDForCtx(ctx), UID: uid, KeyID: rec.KeyID, Mode: mode,
+			HashAlg: cfg.HashAlg, Prehash: cfg.Prehash, TTLSeconds: cfg.TTLSeconds, External: external,
+			SignerUID: signerUID, SignerName: signerName, GroupID: groupID, GroupName: groupName,
+		})
+		alg, _ := core.Lookup(rec.Algorithm)
+		algName := rec.Algorithm
+		if alg != nil {
+			algName = alg.Display
+		}
+		preLabel := prehashDisplay(cfg.Prehash)
+		if external {
+			preLabel = "不适用（外部兼容使用算法标准 pure / 标准哈希签名）"
+		}
+		reply(ctx, fmt.Sprintf("# 已进入文件签名流程\n\n> - 密钥编号：%s\n> - 算法：%s（%s）\n> - 签名模式：%s\n> - 摘要算法：%s\n> - Prehash：%s\n\n请上传需要签名的原文件/图片（可一次上传多个，最多 %d 个）。\n\n机器人确认待签文件后开始签名，完成后返回 .sig 文件（有效期 %d 分钟）。",
+			rec.KeyID, algName, rec.Algorithm, modeDisplay(mode), hashDisplay(cfg.HashAlg), preLabel, maxBatchVerifyFiles, int(pendingSignTTL/time.Minute)))
+		return
+	}
 	hint := "文件签名 " + rec.KeyID + " <序号>"
 	if opts.mode == core.ModeFile {
 		hint += " 整文件"
@@ -1226,16 +1567,6 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 		replyError(ctx, "%v", err)
 		return
 	}
-	cfg, err := getStore().GetSettings(scopeIDForCtx(ctx))
-	if err != nil {
-		replyError(ctx, "读取签名设置失败：%v", err)
-		return
-	}
-	external := cfg.ExternalCompat == core.ExternalCompatible
-	mode := opts.mode
-	if external {
-		mode = core.ModeExternal
-	}
 	limit := limitForMode(mode)
 	if int64(att.Size) > limit {
 		replyError(ctx, "%s文件过大：%d 字节（当前模式上限 %d MiB）。", modeDisplay(mode), att.Size, limit>>20)
@@ -1243,7 +1574,8 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 	}
 	fileName := cleanFileName(att.Filename)
 	mediaType := normalizeAttachmentMediaType(att)
-	job := signJob{mode: mode, hashAlg: cfg.HashAlg, prehash: cfg.Prehash, ttlSecond: cfg.TTLSeconds, external: external}
+	job := signJob{mode: mode, hashAlg: cfg.HashAlg, prehash: cfg.Prehash, ttlSecond: cfg.TTLSeconds, external: external,
+		signerUID: signerUID, signerName: signerName, groupID: groupID, groupName: groupName}
 	alg, _ := core.Lookup(rec.Algorithm)
 	algName := rec.Algorithm
 	if alg != nil {
@@ -1286,6 +1618,7 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 		Key: rec, Mode: job.mode, Prehash: job.prehash, HashAlg: job.hashAlg,
 		FileName: fileName, ContentType: mediaType, FileSize: size, Digest: digest,
 		IssuedAt: now, ExpiresAt: expiresAt, Nonce: nonce,
+		SignerUID: job.signerUID, SignerName: job.signerName, SignGroupID: job.groupID, SignGroupName: job.groupName,
 	}
 	var env *core.Envelope
 	if job.mode == core.ModeExternal {
@@ -1298,6 +1631,9 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 				return
 			}
 			env, err = core.SignExternal(rec, fileName, mediaType, job.hashAlg, data, now, expiresAt, nonce)
+			if err == nil && env != nil {
+				env.SignerUID, env.SignerName, env.SignGroupID, env.SignGroupName = params.SignerUID, params.SignerName, params.SignGroupID, params.SignGroupName
+			}
 		}()
 		if err != nil {
 			replyError(ctx, "后台签名失败：%v", err)
@@ -1908,6 +2244,7 @@ func handlePendingVerify(ctx *zero.Ctx, rest string) {
 	}
 	scope := scopeIDForCtx(ctx)
 	uid := ctx.Event.UserID
+	clearPendingFlows(scope, uid)
 	var sources []nb.Attachment
 	if hasIdx {
 		att, prompt, cerr := chooseAttachment(ctx, idx, true, "文件验签 <序号>")
@@ -2176,8 +2513,10 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 			trustNote += "（首次使用，已自动记录该公钥指纹）"
 		}
 	}
-	reply(ctx, fmt.Sprintf("验签通过 ✅\n%s\n原文件：%s（%s）\n本次文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n%s%s%s\n\n说明：签名已同时验证元数据、内容摘要与密码学签名；请结合公钥指纹确认签名者身份。临时缓存已删除。",
-		common, orNone(env.FileName), orNone(env.ContentType), job.actualName, job.mediaType, actualSize, actualHash, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), orNone(env.Nonce), trustNote, replayNote, legacyNote))
+	// 保存/更新签名索引，供结果里的「查看签名者信息」按钮按签名编号读取。
+	_, _ = getStore().SaveEnvelope(uid, env)
+	replyWithSignerButton(ctx, fmt.Sprintf("验签通过 ✅\n%s\n原文件：%s（%s）\n本次文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n%s%s%s\n\n说明：签名已同时验证元数据、内容摘要与密码学签名；请结合公钥指纹确认签名者身份。临时缓存已删除。",
+		common, orNone(env.FileName), orNone(env.ContentType), job.actualName, job.mediaType, actualSize, actualHash, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), orNone(env.Nonce), trustNote, replayNote, legacyNote), uid, rec.SigID)
 	return true
 }
 
