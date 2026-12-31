@@ -194,13 +194,16 @@ func TestPluginListShowsRegisteredServices(t *testing.T) {
 	if got == "" {
 		t.Fatal("no markdown reply")
 	}
-	for _, want := range []string{"## 插件列表", "```text", "base16384", "choose", "chrev", "breakrepeat", "✅", "```"} {
+	for _, want := range []string{"## 插件列表", "个插件", "> 1. ", "**", " — ", "base16384", "choose", "chrev", "breakrepeat", "✅", "图例：✅ 已启用  ⛔ 本群已禁用"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("插件列表 missing %q:\n%s", want, got)
 		}
 	}
-	if !strings.Contains(got, "✅ 已启用  ⛔ 本群已禁用") {
-		t.Fatalf("插件列表缺少启停状态图例:\n%s", got)
+	if strings.Contains(got, "```") {
+		t.Fatalf("插件列表不应使用 text 代码块，应为块引用列表:\n%s", got)
+	}
+	if !strings.Contains(got, "> 1. ✅ **") && !strings.Contains(got, "> 1. ⛔ **") {
+		t.Fatalf("插件列表条目应为块引用有序列表:\n%s", got)
 	}
 }
 

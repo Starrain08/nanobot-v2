@@ -248,29 +248,23 @@ func list(ctx *zero.Ctx) {
 }
 
 // pluginListMarkdown 生成"插件列表" Markdown（文字指令与按钮回调共用）：
-// 清单放在 text 代码块内，便于手机端对齐查看。
+// 使用与帮助/算法列表一致的块引用列表，而非 text 代码块，手机端可读性更好。
 func pluginListMarkdown(grp int64) string {
 	items := collect()
 	if len(items) == 0 {
 		return "还没有注册任何插件"
 	}
-	maxw := 0
-	for _, c := range items {
-		if n := len(c.Service); n > maxw {
-			maxw = n
-		}
-	}
 	var b strings.Builder
-	b.WriteString("## 插件列表\n\n```text\n")
-	fmt.Fprintf(&b, "插件 %d 个：\n\n", len(items))
-	for _, c := range items {
+	b.WriteString("## 插件列表\n\n")
+	fmt.Fprintf(&b, "共 %d 个插件：\n\n", len(items))
+	for i, c := range items {
 		mark := "✅"
 		if !c.IsEnabledIn(grp) {
 			mark = "⛔"
 		}
-		fmt.Fprintf(&b, "%s %-*s — %s\n", mark, maxw, c.Service, orDash(c.Options.Brief))
+		fmt.Fprintf(&b, "> %d. %s **%s** — %s\n", i+1, mark, c.Service, orDash(c.Options.Brief))
 	}
-	b.WriteString("\n✅ 已启用  ⛔ 本群已禁用\n```")
+	b.WriteString(">\n> 图例：✅ 已启用  ⛔ 本群已禁用")
 	return b.String()
 }
 

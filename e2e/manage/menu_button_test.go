@@ -153,8 +153,8 @@ func TestMenuPublicButtons(t *testing.T) {
 	h.drain()
 
 	body := h.clickMenu(t, "G_MNU", "U_MEMBER", "list")
-	if text := bodyText(body); !strings.Contains(text, "插件") || !strings.Contains(text, "```text") || !strings.Contains(text, "## 插件列表") {
-		t.Fatalf("普通群员应能点只读按钮 插件列表（markdown 代码块）: %q body=%#v", text, body)
+	if text := bodyText(body); !strings.Contains(text, "插件") || !strings.Contains(text, "> 1. ") || !strings.Contains(text, "## 插件列表") || strings.Contains(text, "```") {
+		t.Fatalf("普通群员应能点只读按钮 插件列表（markdown 块引用列表）: %q body=%#v", text, body)
 	}
 	body = h.clickMenu(t, "G_MNU", "U_MEMBER", "services")
 	if bodyText(body) == "" {

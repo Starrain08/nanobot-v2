@@ -174,7 +174,7 @@ func registerMenuInteraction() {
 			text = "执行失败：" + err.Error()
 		}
 		if action == "list" {
-			// 插件列表使用 Markdown 代码块展示，与 /插件列表 文字指令保持一致。
+			// 插件列表使用 Markdown 块引用列表展示，与 /插件列表 文字指令保持一致。
 			replyEventMarkdown(ctx, hit.EventID, text)
 			return
 		}
