@@ -150,13 +150,18 @@ var (
 
 func mustExtSignature(t *testing.T, algID, fileName, mediaType string, data []byte, now int64) (*core.Envelope, string) {
 	t.Helper()
+	return mustExtSignatureRange(t, algID, "KABCDEF012345", fileName, mediaType, data, now, now+3600)
+}
+
+func mustExtSignatureRange(t *testing.T, algID, keyID, fileName, mediaType string, data []byte, issuedAt, expiresAt int64) (*core.Envelope, string) {
+	t.Helper()
 	alg, _ := core.Lookup(algID)
 	pub, priv, err := alg.KeyGen()
 	if err != nil {
 		t.Fatal(err)
 	}
 	key := &core.KeyRecord{
-		KeyID: "KABCDEF012345", OwnerUID: 999999, Algorithm: alg.ID,
+		KeyID: keyID, OwnerUID: 999999, Algorithm: alg.ID,
 		PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv),
 	}
 	digest, size, err := core.HashBytesWithAlg(data, core.HashSHA256)
@@ -167,7 +172,7 @@ func mustExtSignature(t *testing.T, algID, fileName, mediaType string, data []by
 	env, err := core.SignArtifact(core.SignParams{
 		Key: key, Mode: core.ModeHash, Prehash: core.PrehashLegacy, HashAlg: core.HashSHA256,
 		FileName: fileName, ContentType: mediaType, FileSize: size, Digest: digest,
-		IssuedAt: now, ExpiresAt: now + 3600, Nonce: nonce,
+		IssuedAt: issuedAt, ExpiresAt: expiresAt, Nonce: nonce,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -918,7 +923,7 @@ func TestEsignHelpCallbackButtonsAndCodeBlocks(t *testing.T) {
 		t.Fatalf("设置回复不应再使用 fenced text 代码块: %q", got)
 	}
 	setTags := decodeCmdTags(t, got)
-	for _, wantShow := range []string{"签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "签名设置 prehash 兼容|标准", "签名设置 密钥信任 严格|首次信任|宽松", "签名设置 重放保护 开启|关闭", "签名设置 外部兼容 独立|兼容", "签名设置 有效期 24h", "签名设置 信任指纹 <指纹> [密钥编号]", "签名设置 信任密钥 <本地密钥编号>", "签名设置 取消信任 <指纹|密钥编号>", "签名设置 信任列表"} {
+	for _, wantShow := range []string{"签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "签名设置 prehash 兼容|标准", "签名设置 密钥信任 严格|首次信任|宽松", "签名设置 重放保护 开启|关闭", "签名设置 外部兼容 独立|兼容", "签名设置 有效期 24h|无限", "签名设置 信任指纹 <指纹> [密钥编号]", "签名设置 信任密钥 <本地密钥编号>", "签名设置 取消信任 <指纹|密钥编号>", "签名设置 信任列表"} {
 		if !setTags[wantShow] {
 			t.Fatalf("设置回复缺少可点击指令 %q（已有 %v）", wantShow, setTags)
 		}
@@ -975,4 +980,214 @@ func decodeCmdTags(t *testing.T, md string) map[string]bool {
 		out[show] = true
 	}
 	return out
+}
+
+// esignFeedQuoted 模拟：用户先发了带附件的消息，然后引用该消息发送指令。
+func esignFeedQuoted(t *testing.T, h *harness, group, user, role, text string, quoted []esignAttachment) {
+	t.Helper()
+	h.n++
+	d := map[string]interface{}{
+		"id":           fmt.Sprintf("MSG_ESQ%d", h.n),
+		"group_openid": group,
+		"timestamp":    "2026-12-31T11:00:00+08:00",
+		"message_type": 103,
+		"content":      text,
+		"author": map[string]interface{}{
+			"id": user, "member_openid": user, "username": "签名测试用户", "member_role": role,
+		},
+		"message_scene": map[string]interface{}{
+			"source": "default", "ext": []string{"ref_msg_idx=REF_ES"},
+		},
+		"msg_elements": []map[string]interface{}{{
+			"msg_idx": "REF_ES", "message_type": 103, "content": "", "attachments": quoted,
+		}},
+	}
+	raw, err := json.Marshal(map[string]interface{}{
+		"id": fmt.Sprintf("EVT_ESQ%d", h.n), "op": 0, "s": h.n,
+		"t": "GROUP_MESSAGE_CREATE", "d": d,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.bot.Feed(raw); err != nil {
+		t.Fatalf("feed quoted esign %q: %v", text, err)
+	}
+}
+
+// 新验签流程：用户发送原文件/引用原文件发送「文件验签」确认 → 机器人提示上传 .sig →
+// 用户上传 .sig 后自动与待验签原文件校对验签。同时验证旧「文件验签 <签名编号>」兼容。
+func TestEsignTwoStepSigUploadFlow(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_FLOW_" + suffix
+	user := "U_ESIGN_FLOW_" + suffix
+	data := []byte("two-step verification payload for .sig upload")
+	now := time.Now().Unix()
+	env, fp := mustExtSignature(t, "ed25519", "doc.txt", "file", data, now)
+	sigJSON, err := core.MarshalEnvelope(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/doc.txt":
+			_, _ = w.Write(data)
+		case "/doc.sig":
+			_, _ = w.Write(sigJSON)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	dataAtt := []esignAttachment{{ContentType: "file", Filename: "doc.txt", URL: srv.URL + "/doc.txt", Size: len(data)}}
+	sigAtt := []esignAttachment{{ContentType: "file", Filename: "doc.sig", URL: srv.URL + "/doc.sig", Size: len(sigJSON)}}
+
+	// 未确认原文件就直接上传 .sig：提示按两步流程先确认原文件。
+	esignFeed(t, h, group, user, "", sigAtt)
+	got := esignCollectUntil(t, h, "尚未确认待验签文件", 10*time.Second)
+	if !strings.Contains(got, "文件验签") {
+		t.Fatalf("sig without pending should guide to 文件验签: %q", got)
+	}
+
+	// 先信任外部公钥指纹（个人操作，普通成员可做）。
+	got = esignSayWait(t, h, group, user, "签名设置 信任指纹 "+fp+" KABCDEF012345", nil, "已信任公钥指纹")
+	// 第一步：附带原文件发送「文件验签」确认待验签文件。
+	esignFeed(t, h, group, user, "文件验签", dataAtt)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	for _, want := range []string{"已受理文件验签任务", "已确认待验签文件", "doc.txt", "请上传对应的 .sig"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("step1 confirm source missing %q: %q", want, got)
+		}
+	}
+	// 第二步：上传 .sig，无需任何指令，自动与待验签原文件校对。
+	esignFeed(t, h, group, user, "", sigAtt)
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	for _, want := range []string{"已收到签名文件 .sig", "待验签原文件：doc.txt", "验签通过", "doc.txt", "重放保护：本次验签成功已记录"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("step2 uploaded sig reply missing %q: %q", want, got)
+		}
+	}
+	waitTempClean(t)
+	// 成功后待验签原文件缓存已消耗；再次上传 .sig 会提示先确认原文件。
+	esignFeed(t, h, group, user, "", sigAtt)
+	got = esignCollectUntil(t, h, "尚未确认待验签文件", 10*time.Second)
+	if !strings.Contains(got, "文件验签") {
+		t.Fatalf("pending should be consumed after success: %q", got)
+	}
+
+	// 引用先前原文件消息发送「文件验签」也应走同样两步流程（关闭重放以便复用同一 .sig）。
+	got = esignSayWaitRole(t, h, group, user, "admin", "签名设置 重放保护 关闭", nil, "签名设置已更新")
+	esignFeedQuoted(t, h, group, user, "member", "文件验签", dataAtt)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	if !strings.Contains(got, "已确认待验签文件") || !strings.Contains(got, "doc.txt") {
+		t.Fatalf("quoted source confirm unexpected: %q", got)
+	}
+	esignFeed(t, h, group, user, "", sigAtt)
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "验签通过") || !strings.Contains(got, "ed25519") {
+		t.Fatalf("quoted source verify unexpected: %q", got)
+	}
+	waitTempClean(t)
+}
+
+// 无限有效期与自定义有效期设置；永久签名验签通过且显示永久有效。
+func TestEsignInfiniteAndCustomValidity(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_TTL_" + suffix
+	admin := "U_ESIGN_TTL_" + suffix
+	data := []byte("infinite validity payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+	att := []esignAttachment{{ContentType: "file", Filename: "data.bin", URL: srv.URL + "/data.bin", Size: len(data)}}
+
+	// 自定义有效期：7d / 2h30m
+	got := esignSayWaitRole(t, h, group, admin, "admin", "签名设置 有效期 7d", nil, "签名设置已更新")
+	if !strings.Contains(got, "604800 秒") {
+		t.Fatalf("custom 7d TTL not applied: %q", got)
+	}
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 有效期 2h30m", nil, "签名设置已更新")
+	if !strings.Contains(got, "9000 秒") {
+		t.Fatalf("custom 2h30m TTL not applied: %q", got)
+	}
+	// 无限期
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 有效期 无限", nil, "签名设置已更新")
+	if !strings.Contains(got, "永久有效（无限期）") {
+		t.Fatalf("infinite TTL setting not applied: %q", got)
+	}
+	got = esignSayWait(t, h, group, admin, "签名设置", nil, "## 签名设置")
+	if !strings.Contains(got, "有效期：永久有效（无限期）") {
+		t.Fatalf("settings view should show infinite TTL: %q", got)
+	}
+	// 用永久有效期签名
+	got = esignSayWait(t, h, group, admin, "签名密钥生成 ed25519 永久签名", nil, "签名密钥已生成")
+	keyID := keyIDRE.FindString(got)
+	if keyID == "" {
+		t.Fatalf("keygen missing key id: %q", got)
+	}
+	esignFeed(t, h, group, admin, "文件签名 "+keyID, att)
+	got = esignCollectUntil(t, h, "签名成功", 30*time.Second)
+	if !strings.Contains(got, "过期时间：永久有效（无限期）") {
+		t.Fatalf("infinite TTL sign should display 永久有效: %q", got)
+	}
+	waitTempClean(t)
+
+	// 手工构造永久有效外部 .sig（ExpiresAt=0），两步流程验签应通过。
+	now := time.Now().Unix()
+	env, fp := mustExtSignatureRange(t, "ed25519", "K111111111111", "data.bin", "file", data, now, 0)
+	sigJSON, _ := core.MarshalEnvelope(env)
+	sigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/data.bin":
+			_, _ = w.Write(data)
+		case "/forever.sig":
+			_, _ = w.Write(sigJSON)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sigSrv.Close()
+	attr := []esignAttachment{{ContentType: "file", Filename: "data.bin", URL: sigSrv.URL + "/data.bin", Size: len(data)}}
+	sigAttr := []esignAttachment{{ContentType: "file", Filename: "forever.sig", URL: sigSrv.URL + "/forever.sig", Size: len(sigJSON)}}
+	got = esignSayWait(t, h, group, admin, "签名设置 信任指纹 "+fp+" K111111111111", nil, "已信任公钥指纹")
+	esignFeed(t, h, group, admin, "文件验签", attr)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	esignFeed(t, h, group, admin, "", sigAttr)
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "过期时间：永久有效（无限期）") {
+		t.Fatalf("infinite signature verify should display 永久有效: %q", got)
+	}
+	waitTempClean(t)
+}
+
+// 普通回复也使用 Markdown 消息（msg_type=2），不再是 message.Text。
+func TestEsignRepliesAreMarkdown(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_MD_" + suffix
+	user := "U_ESIGN_MD_" + suffix
+	esignFeed(t, h, group, user, "签名密钥列表", nil)
+	var body []byte
+	select {
+	case r := <-h.fp.Sent:
+		body = r.Body
+	case <-time.After(10 * time.Second):
+		t.Fatal("no reply")
+	}
+	var out struct {
+		MsgType  int    `json:"msg_type"`
+		Content  string `json:"content"`
+		Markdown struct {
+			Content string `json:"content"`
+		} `json:"markdown"`
+	}
+	_ = json.Unmarshal(body, &out)
+	if out.MsgType != 2 || out.Content != "" || !strings.HasPrefix(out.Markdown.Content, "### ") {
+		t.Fatalf("普通回复应为 markdown 消息: msg_type=%d content=%q body=%s", out.MsgType, out.Content, string(body))
+	}
+	if !strings.Contains(out.Markdown.Content, "你还没有签名密钥") {
+		t.Fatalf("markdown reply missing expected text: %q", out.Markdown.Content)
+	}
 }

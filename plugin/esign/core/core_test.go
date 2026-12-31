@@ -560,3 +560,73 @@ func TestStoreSettingsTrustAndReplay(t *testing.T) {
 		t.Fatalf("expired used record should be pruned: already=%v err=%v", already, err)
 	}
 }
+
+// 无限有效期：ExpiresAt=0 表示永久有效，纳入元数据签名；重放记录不自动过期。
+func TestInfiniteValidityAndCustomTTLParsing(t *testing.T) {
+	cfg := ScopeSettings{TTLSeconds: TTLInfinite}
+	if err := cfg.Normalize(); err != nil || cfg.TTLSeconds != TTLInfinite {
+		t.Fatalf("infinite TTL normalize: cfg=%+v err=%v", cfg, err)
+	}
+	cfg = ScopeSettings{TTLSeconds: 365 * 86400}
+	if err := cfg.Normalize(); err != nil || cfg.TTLSeconds != 365*86400 {
+		t.Fatalf("custom 365d TTL normalize: cfg=%+v err=%v", cfg, err)
+	}
+	cfg = ScopeSettings{TTLSeconds: 30}
+	if err := cfg.Normalize(); err == nil {
+		t.Fatal("TTL below 60s should fail")
+	}
+
+	alg, _ := Lookup("ed25519")
+	pub, priv, err := alg.KeyGen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := &KeyRecord{KeyID: "K0123456789AB", OwnerUID: 7, Algorithm: alg.ID,
+		PublicKey: base64.StdEncoding.EncodeToString(pub), PrivateKey: base64.StdEncoding.EncodeToString(priv)}
+	data := []byte("never expiring signature payload")
+	digest, size, _ := HashBytesWithAlg(data, HashSHA512)
+	now := time.Now().Unix()
+	env, err := SignArtifact(SignParams{Key: key, Mode: ModeHash, Prehash: PrehashStandard, HashAlg: HashSHA512,
+		FileName: "forever.txt", ContentType: "text/plain", FileSize: size, Digest: digest,
+		IssuedAt: now - 10*365*86400, ExpiresAt: 0, Nonce: "0123456789abcdef0123456789abcdef"})
+	if err != nil {
+		t.Fatalf("SignArtifact infinite: %v", err)
+	}
+	if env.ExpiresAt != 0 {
+		t.Fatalf("ExpiresAt=%d want 0", env.ExpiresAt)
+	}
+	raw, _ := MarshalEnvelope(env)
+	parsed, _, _, _, err := ParseEnvelope(raw)
+	if err != nil {
+		t.Fatalf("ParseEnvelope infinite: %v", err)
+	}
+	res, err := VerifyArtifact(parsed, nil, digest, size, "forever.txt", "text/plain")
+	if err != nil || !res.CryptoValid || !res.MetadataMatch || !res.ContentMatch {
+		t.Fatalf("VerifyArtifact infinite: %+v err=%v", res, err)
+	}
+	// 把 ExpiresAt 改为未来时间但不重签：元数据签名必须失败。
+	bad := *parsed
+	bad.ExpiresAt = now + 3600
+	res, err = VerifyArtifact(&bad, nil, digest, size, "forever.txt", "text/plain")
+	if err != nil || res.CryptoValid {
+		t.Fatalf("tampered ExpiresAt should fail metadata signature: %+v err=%v", res, err)
+	}
+	// 外部兼容签名也支持永久有效。
+	envExt, err := SignExternal(key, "forever.txt", "text/plain", HashSHA256, data, now, 0, "0123456789abcdef0123456789abcdef")
+	if err != nil || envExt.ExpiresAt != 0 {
+		t.Fatalf("SignExternal infinite: env=%+v err=%v", envExt, err)
+	}
+	// 重放记录 expiresAt=0 永不过期、不会被清理。
+	dir := t.TempDir()
+	st := NewStore(dir)
+	if already, err := st.MarkSignatureUsed(9, "S0123456789AB", 0, now); err != nil || already {
+		t.Fatalf("mark infinite used: already=%v err=%v", already, err)
+	}
+	if used, _ := st.IsSignatureUsed(9, "S0123456789AB"); !used {
+		t.Fatal("infinite used record should stay used")
+	}
+	// 即使经过很久并触发清理，永久记录仍存在。
+	if already, err := st.MarkSignatureUsed(9, "S0123456789AB", 0, now+100*365*86400); err != nil || !already {
+		t.Fatalf("infinite used record should not be pruned: already=%v err=%v", already, err)
+	}
+}

@@ -37,7 +37,7 @@ func SignExternal(key *KeyRecord, fileName, contentType, hashAlg string, data []
 	if err != nil {
 		return nil, err
 	}
-	if issuedAt <= 0 || expiresAt <= issuedAt {
+	if issuedAt <= 0 || expiresAt < 0 || (expiresAt > 0 && expiresAt <= issuedAt) {
 		return nil, errors.New("签发时间或过期时间非法")
 	}
 	if len(nonce) != 32 {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -337,6 +338,29 @@ func (s *Store) ImportEnvelope(ownerUID int64, data []byte) (*SignatureRecord, e
 		return nil, err
 	}
 	return s.SaveEnvelope(ownerUID, env)
+}
+
+// FindSignatureByRawSignature 根据 .sig 原始签名字节查找本机保存的签名记录。
+// 用于外部兼容模式（.sig 为原始二进制签名）在自动验签时恢复算法/公钥/元数据。
+func (s *Store) FindSignatureByRawSignature(rawSig []byte) (*SignatureRecord, bool, error) {
+	if len(rawSig) == 0 {
+		return nil, false, errors.New("empty signature")
+	}
+	sigID := SigIDFromSignature(rawSig)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return nil, false, err
+	}
+	rec, ok := s.state.Sigs[sigID]
+	if !ok {
+		return nil, false, nil
+	}
+	stored, err := base64.StdEncoding.DecodeString(rec.Signature)
+	if err != nil || !bytes.Equal(stored, rawSig) {
+		return nil, false, nil
+	}
+	return copySigAndEnv(rec), true, nil
 }
 
 // GetSignature 按签名编号取出记录（用于验签/详情）。

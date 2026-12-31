@@ -324,7 +324,7 @@ func ParseEnvelope(data []byte) (*Envelope, *Algorithm, []byte, []byte, error) {
 		if env.KeyFingerprint != Fingerprint(pub) {
 			return nil, nil, nil, nil, errors.New("签名文件中的公钥指纹与公钥不匹配")
 		}
-		if env.IssuedAt <= 0 || env.ExpiresAt <= env.IssuedAt {
+		if env.IssuedAt <= 0 || env.ExpiresAt < 0 || (env.ExpiresAt > 0 && env.ExpiresAt <= env.IssuedAt) {
 			return nil, nil, nil, nil, errors.New("签名文件中的签发/过期时间非法")
 		}
 		if len(env.Nonce) != 32 {
@@ -392,7 +392,7 @@ func SignArtifact(p SignParams) (*Envelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.IssuedAt <= 0 || p.ExpiresAt <= p.IssuedAt {
+	if p.IssuedAt <= 0 || p.ExpiresAt < 0 || (p.ExpiresAt > 0 && p.ExpiresAt <= p.IssuedAt) {
 		return nil, errors.New("签发时间或过期时间非法")
 	}
 	if len(p.Nonce) != 32 {

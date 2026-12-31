@@ -18,8 +18,9 @@ const (
 	ReplayStrict = "strict" // 一次性使用 + 有效期校验
 	ReplayOff    = "off"    // 只校验有效期，不记录已使用
 
-	DefaultTTLSeconds int64 = 86400 // 24 小时
-	MaxTTLSeconds     int64 = 30 * 24 * 3600
+	DefaultTTLSeconds int64 = 86400                 // 24 小时
+	MaxTTLSeconds     int64 = 100 * 365 * 24 * 3600 // 自定义有效期上限 100 年
+	TTLInfinite       int64 = -1                    // 永久有效：信封 ExpiresAt=0，重放记录不自动过期
 
 	ExternalIndependent = "independent" // 独立：仅本插件可验签的自定义信封
 	ExternalCompatible  = "compatible"  // 兼容：输出标准 detached 签名 + SPKI PEM 公钥，可外部验证
@@ -124,8 +125,8 @@ func (s *ScopeSettings) Normalize() error {
 	if ttl == 0 {
 		ttl = def.TTLSeconds
 	}
-	if ttl < 60 || ttl > MaxTTLSeconds {
-		return fmt.Errorf("有效期需要在 60 秒到 %d 天之间", MaxTTLSeconds/86400)
+	if ttl != TTLInfinite && (ttl < 60 || ttl > MaxTTLSeconds) {
+		return fmt.Errorf("有效期需要为 1 分钟到 %d 年之间，或设置无限期", MaxTTLSeconds/(365*86400))
 	}
 	compatMode, err := NormalizeExternalCompat(s.ExternalCompat)
 	if err != nil {
