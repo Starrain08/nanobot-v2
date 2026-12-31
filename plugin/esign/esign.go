@@ -66,7 +66,7 @@ var (
 			"签名密钥列表 / 签名公钥 <密钥编号> / 签名密钥删除 <密钥编号>\n" +
 			"文件签名 [密钥编号] [序号] [整文件]\n" +
 			"整文件签名 [密钥编号] [序号]\n" +
-			"文件验签 [序号]：引用原文件消息发送确认，再按提示上传 .sig 文件\n" +
+			"文件验签 [序号]：可先发指令再上传原文件，或引用原文件发送确认；确认后上传一个或多个 .sig 批量验签\n" +
 			"签名详情 <签名编号>\n" +
 			"签名算法 / 签名帮助\n\n" +
 			"【设置】\n" +
@@ -138,7 +138,9 @@ func init() {
 		},
 	}
 	engine.On("message", isEsignCommand).SetBlock(true).Handle(dispatch)
-	// 自动验签：消息里带 .sig（以及原文件）时无需任何指令直接验签。
+	// 先发「文件验签」指令后进入等待原文件状态：下一条带普通附件的消息作为待验签原文件。
+	engine.On("message", isEsignSourceUpload).SetBlock(true).Handle(handleSourceUpload)
+	// 收到上传的 .sig（一个或多个）后与已确认原文件批量校对；此步无需指令。
 	engine.On("message", isEsignAutoVerify).SetBlock(true).Handle(handleAutoVerify)
 	// 独立裸引擎处理帮助/设置/算法页面的回调按钮；不依赖 control 的消息规则。
 	interactionEngin.OnNotice().SetBlock(false).Handle(handleInteraction)
@@ -440,7 +442,7 @@ func helpMarkdown() string {
 	}{
 		{"文件签名 ", "文件签名 [密钥编号] [序号] [整文件]", "附带/引用文件或图片，后台签名"},
 		{"整文件签名 ", "整文件签名 [密钥编号] [序号]", "整文件 raw 签名 + 元数据签名"},
-		{"文件验签 ", "文件验签 [序号]", "引用原文件消息发送确认，然后按提示上传 .sig"},
+		{"文件验签 ", "文件验签 [序号]", "可先发指令再上传原文件，或引用原文件发送；确认后上传一个或多个 .sig 批量验签"},
 		{"签名密钥生成 ", "签名密钥生成 <算法> [标签]", "生成密钥（私钥只保存在服务端）"},
 		{"签名密钥列表", "签名密钥列表", "查看密钥与公钥指纹"},
 		{"签名公钥 ", "签名公钥 <密钥编号>", "导出公钥（独立=JSON，兼容=SPKI PEM）"},
@@ -452,7 +454,7 @@ func helpMarkdown() string {
 		fmt.Fprintf(&b, "> %d. %s · %s\n", i+1, cmdInputTag(c.text, c.show), c.desc)
 	}
 	b.WriteString("\n## 说明\n\n")
-	b.WriteString("- 验签两步：先发送/引用原文件发送「文件验签」确认原文件，再按提示上传签名生成的 .sig 文件自动校对。\n")
+	b.WriteString("- 验签支持先发「文件验签」再传原文件，或引用原文件发送确认；确认原文件后上传一个或多个 .sig 批量校对（单批最多 20 个）。\n")
 	b.WriteString("- 附件与指令放在同一条消息，或引用刚发送的附件消息；多附件按提示加序号。\n")
 	b.WriteString("- 修改群设置需管理员/超管；个人信任列表任何用户可操作。\n")
 	b.WriteString("- 独立模式仅本插件可验签；兼容模式输出标准原始 .sig 与 SPKI PEM 公钥。\n")
@@ -1415,19 +1417,27 @@ func handleImport(ctx *zero.Ctx, rest string) {
 		rec.SigID, rec.Envelope.Format, modeDisplay(rec.Envelope.EffectiveMode()), hashDisplay(rec.Envelope.EffectiveHashAlg()), prehashDisplay(rec.Envelope.EffectivePrehash()), algName, rec.Algorithm, rec.KeyID, rec.Envelope.KeyFingerprint, orNone(rec.FileName), orNone(rec.Envelope.ContentType), rec.FileSize, rec.Envelope.ContentDigest(), fmtUnix(rec.Envelope.IssuedAt), fmtExpiry(rec.Envelope.ExpiresAt), orNone(rec.Envelope.Nonce), legacyNote, rec.Envelope.KeyFingerprint, rec.KeyID))
 }
 
-// ---------- 待验签原文件与 .sig 上传流程 ----------
+// ---------- 待验签原文件与 .sig 上传流程（支持先指令后文件 + 批量） ----------
 
-const pendingVerifyTTL = 10 * time.Minute
+const (
+	pendingVerifyTTL    = 10 * time.Minute
+	maxBatchVerifyFiles = 20
+)
 
-type pendingVerify struct {
-	Key       string
-	ScopeID   int64
-	UID       int64
+type pendingSource struct {
 	TempPath  string
 	FileName  string
 	MediaType string
 	Size      int64
-	CreatedAt time.Time
+}
+
+type pendingVerify struct {
+	Key           string
+	ScopeID       int64
+	UID           int64
+	WaitingSource bool
+	Sources       []pendingSource
+	CreatedAt     time.Time
 }
 
 var (
@@ -1438,8 +1448,13 @@ var (
 func pendingKey(scope, uid int64) string { return fmt.Sprintf("%d:%d", scope, uid) }
 
 func discardPendingLocked(p *pendingVerify) {
-	if p != nil && p.TempPath != "" {
-		_ = os.Remove(p.TempPath)
+	if p == nil {
+		return
+	}
+	for _, s := range p.Sources {
+		if s.TempPath != "" {
+			_ = os.Remove(s.TempPath)
+		}
 	}
 }
 
@@ -1461,6 +1476,7 @@ func getPendingVerify(scope, uid int64) (*pendingVerify, bool) {
 		return nil, false
 	}
 	cp := *p
+	cp.Sources = append([]pendingSource(nil), p.Sources...)
 	return &cp, true
 }
 
@@ -1476,16 +1492,6 @@ func putPendingVerify(p *pendingVerify) {
 	p.Key = k
 	p.CreatedAt = now
 	pendingVerifies[k] = p
-}
-
-func discardPendingIfMatch(scope, uid int64, tempPath string) {
-	pendingMu.Lock()
-	defer pendingMu.Unlock()
-	k := pendingKey(scope, uid)
-	if p := pendingVerifies[k]; p != nil && p.TempPath == tempPath {
-		discardPendingLocked(p)
-		delete(pendingVerifies, k)
-	}
 }
 
 func combinedAttachments(ctx *zero.Ctx) []nb.Attachment {
@@ -1520,8 +1526,114 @@ func isLegacySigID(tok string) bool {
 	return true
 }
 
+// isEsignSourceUpload：用户先发「文件验签」进入等待源文件状态后，下一条带普通附件的
+// 消息（无命令）即作为本批次待验签原文件。
+func isEsignSourceUpload(ctx *zero.Ctx) bool {
+	if ctx == nil || ctx.Event == nil {
+		return false
+	}
+	if _, ok := parseCommand(ctx); ok {
+		return false
+	}
+	plain := strings.TrimSpace(textutil.Plain(ctx))
+	if strings.HasPrefix(plain, "/") {
+		return false
+	}
+	scope := scopeIDForCtx(ctx)
+	pending, ok := getPendingVerify(scope, ctx.Event.UserID)
+	if !ok || !pending.WaitingSource {
+		return false
+	}
+	for _, a := range combinedAttachments(ctx) {
+		if !isSigAttachment(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func handleSourceUpload(ctx *zero.Ctx) {
+	sources := collectNonSigAttachments(ctx)
+	if len(sources) == 0 {
+		return
+	}
+	if len(sources) > maxBatchVerifyFiles {
+		replyError(ctx, "一次最多确认 %d 个待验签原文件（本次 %d 个），请分批发送。", maxBatchVerifyFiles, len(sources))
+		return
+	}
+	scope := scopeIDForCtx(ctx)
+	uid := ctx.Event.UserID
+	pending, ok := getPendingVerify(scope, uid)
+	if !ok || !pending.WaitingSource {
+		return
+	}
+	release, busy := tryStartJob(uid)
+	if release == nil {
+		replyError(ctx, "%s", busy)
+		return
+	}
+	reply(ctx, fmt.Sprintf("已收到待验签原文件 %d 个\n\n正在下载并确认原文件，随后会提示上传对应的 .sig 签名文件（支持批量上传）。", len(sources)))
+	go func() {
+		defer release()
+		downloadAndStorePendingSources(ctx, scope, uid, sources)
+	}()
+}
+
+func collectNonSigAttachments(ctx *zero.Ctx) []nb.Attachment {
+	atts := nb.MessageAttachments(ctx)
+	if len(atts) == 0 {
+		atts = nb.QuotedAttachments(ctx)
+	}
+	out := make([]nb.Attachment, 0, len(atts))
+	for _, a := range atts {
+		if a.URL != "" && !isSigAttachment(a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func downloadAndStorePendingSources(ctx *zero.Ctx, scope, uid int64, sources []nb.Attachment) {
+	pending := &pendingVerify{ScopeID: scope, UID: uid}
+	cleanup := func() {
+		for _, s := range pending.Sources {
+			_ = os.Remove(s.TempPath)
+		}
+	}
+	for _, a := range sources {
+		if err := checkContentAttachment(a); err != nil {
+			cleanup()
+			replyError(ctx, "%s：%v", cleanFileName(a.Filename), err)
+			return
+		}
+		if int64(a.Size) > maxFileBytes {
+			cleanup()
+			replyError(ctx, "%s 文件过大：%d 字节（当前上限 %d MiB）。", cleanFileName(a.Filename), a.Size, maxFileBytes>>20)
+			return
+		}
+		tmpPath, _, size, err := downloadToTemp(a, maxFileBytes, core.HashSHA256)
+		if err != nil {
+			cleanup()
+			replyError(ctx, "文件验签失败：下载原文件 %s 失败：%v", cleanFileName(a.Filename), err)
+			return
+		}
+		pending.Sources = append(pending.Sources, pendingSource{
+			TempPath: tmpPath, FileName: cleanFileName(a.Filename), MediaType: normalizeAttachmentMediaType(a), Size: size,
+		})
+	}
+	putPendingVerify(pending)
+	var b strings.Builder
+	b.WriteString("# 已确认待验签文件\n\n")
+	fmt.Fprintf(&b, "共 %d 个：\n", len(pending.Sources))
+	for i, s := range pending.Sources {
+		fmt.Fprintf(&b, "> %d. %s（%s，%d 字节）\n", i+1, s.FileName, s.MediaType, s.Size)
+	}
+	fmt.Fprintf(&b, "\n请上传对应的 .sig 签名文件（可一次上传多个，支持批量校对）；请在 %d 分钟内上传。", int(pendingVerifyTTL/time.Minute))
+	reply(ctx, b.String())
+}
+
 // isEsignAutoVerify 仅在消息带 .sig 附件且不是显式指令时触发：
-// 消耗此前通过「文件验签」确认的原文件，对 .sig 进行自动校对验签。
+// 用此前通过「文件验签」确认的原文件（可多个）对上传的 .sig（可多个）批量校对。
 func isEsignAutoVerify(ctx *zero.Ctx) bool {
 	if ctx == nil || ctx.Event == nil {
 		return false
@@ -1552,19 +1664,19 @@ func handleAutoVerify(ctx *zero.Ctx) {
 	if len(sigs) == 0 {
 		return
 	}
-	if len(sigs) > 1 {
-		reply(ctx, "# 自动验签\n\n一次请只上传 **1 个 .sig 签名文件**，以便与已确认的待验签原文件配对。\n\n### 检测到的 .sig 文件\n"+attachmentListText(sigs))
+	if len(sigs) > maxBatchVerifyFiles {
+		replyError(ctx, "一次最多上传 %d 个 .sig 文件（本次 %d 个），请分批上传。", maxBatchVerifyFiles, len(sigs))
 		return
 	}
 	scope := scopeIDForCtx(ctx)
 	uid := ctx.Event.UserID
 	pending, ok := getPendingVerify(scope, uid)
-	if !ok {
-		reply(ctx, "# 尚未确认待验签文件\n\n请按以下两步操作：\n> 1. 发送原文件/图片，或引用包含原文件的消息发送「文件验签」指令确认待验签文件。\n> 2. 机器人提示确认后，再上传对应的 .sig 签名文件。\n\n检测到 .sig：`"+cleanFileName(sigs[0].Filename)+"`")
-		return
-	}
-	if int64(sigs[0].Size) > MaxSignatureFileBytes {
-		replyError(ctx, "签名文件过大：%d 字节（上限 %d MiB）。", sigs[0].Size, MaxSignatureFileBytes>>20)
+	if !ok || pending.WaitingSource || len(pending.Sources) == 0 {
+		if ok && pending.WaitingSource {
+			reply(ctx, "# 请先上传待验签原文件\n\n当前处于等待原文件状态：请先上传需要验签的原文件/图片（可一次上传多个），机器人确认原文件后会提示你上传对应的 .sig 签名文件。")
+			return
+		}
+		reply(ctx, "# 尚未确认待验签文件\n\n请按以下步骤操作：\n> 1. 发送「文件验签」进入验签流程（可先发送指令，再上传原文件；也可直接附带/引用原文件发送「文件验签」）。\n> 2. 按提示上传对应的 .sig 签名文件（支持一次上传多个批量校对）。\n\n检测到 .sig："+cleanFileName(sigs[0].Filename))
 		return
 	}
 	release, busy := tryStartJob(uid)
@@ -1572,73 +1684,181 @@ func handleAutoVerify(ctx *zero.Ctx) {
 		replyError(ctx, "%s", busy)
 		return
 	}
-	reply(ctx, fmt.Sprintf("已收到签名文件 .sig\n签名文件：%s（%d 字节）\n待验签原文件：%s（%s，%d 字节）\n\n正在校对原文件与签名文件，完成后返回验签结果。",
-		cleanFileName(sigs[0].Filename), sigs[0].Size, pending.FileName, pending.MediaType, pending.Size))
-	sigCopy := sigs[0]
+	var b strings.Builder
+	fmt.Fprintf(&b, "已收到签名文件 .sig\n本次上传：%d 个\n待确认原文件共 %d 个\n", len(sigs), len(pending.Sources))
+	for _, s := range pending.Sources {
+		fmt.Fprintf(&b, "待验签原文件：%s（%s，%d 字节）\n", s.FileName, s.MediaType, s.Size)
+	}
+	b.WriteString("\n正在批量校对原文件与签名文件，完成后返回验签结果。")
+	reply(ctx, b.String())
+	sigsCopy := append([]nb.Attachment(nil), sigs...)
 	pendingCopy := *pending
+	pendingCopy.Sources = append([]pendingSource(nil), pending.Sources...)
 	go func() {
 		defer release()
-		runPendingVerify(ctx, uid, pendingCopy, sigCopy)
+		runPendingBatchVerify(ctx, uid, pendingCopy, sigsCopy)
 	}()
 }
 
-// runPendingVerify 下载 .sig，解析签名/公钥/算法后与已确认的原文件临时文件比对。
-func runPendingVerify(ctx *zero.Ctx, uid int64, pending pendingVerify, sigAtt nb.Attachment) {
-	sigData, err := downloadAttachmentLimit(sigAtt, MaxSignatureFileBytes)
-	if err != nil {
-		replyError(ctx, "验签失败：下载 .sig 失败：%v", err)
-		return
-	}
-	var env *core.Envelope
-	var sigID string
-	trimmed := strings.TrimSpace(string(sigData))
-	if strings.HasPrefix(trimmed, "{") {
-		parsed, _, _, sigBytes, perr := core.ParseEnvelope(sigData)
-		if perr != nil {
-			replyError(ctx, "验签失败：解析 .sig 失败：%v", perr)
-			return
+type batchVerifyResult struct {
+	SigName  string
+	FileName string
+	OK       bool
+	Note     string
+}
+
+func runPendingBatchVerify(ctx *zero.Ctx, uid int64, pending pendingVerify, sigs []nb.Attachment) {
+	consumed := make([]bool, len(pending.Sources))
+	results := make([]batchVerifyResult, 0, len(sigs))
+	for _, sigAtt := range sigs {
+		sigName := cleanFileName(sigAtt.Filename)
+		res := batchVerifyResult{SigName: sigName}
+		sigData, err := downloadAttachmentLimit(sigAtt, MaxSignatureFileBytes)
+		if err != nil {
+			replyError(ctx, "验签失败：%s：下载 .sig 失败：%v", sigName, err)
+			res.Note = "下载失败"
+			results = append(results, res)
+			continue
 		}
-		env = parsed
-		sigID = core.SigIDFromSignature(sigBytes)
-	} else {
-		rec, ok, ferr := getStore().FindSignatureByRawSignature(sigData)
-		if ferr != nil {
-			replyError(ctx, "验签失败：查找签名记录失败：%v", ferr)
-			return
+		var env *core.Envelope
+		var sigID string
+		trimmed := strings.TrimSpace(string(sigData))
+		if strings.HasPrefix(trimmed, "{") {
+			parsed, _, _, sigBytes, perr := core.ParseEnvelope(sigData)
+			if perr != nil {
+				replyError(ctx, "验签失败：%s：解析 .sig 失败：%v", sigName, perr)
+				res.Note = "解析失败"
+				results = append(results, res)
+				continue
+			}
+			env = parsed
+			sigID = core.SigIDFromSignature(sigBytes)
+		} else {
+			rec, ok, ferr := getStore().FindSignatureByRawSignature(sigData)
+			if ferr != nil {
+				replyError(ctx, "验签失败：%s：查找签名记录失败：%v", sigName, ferr)
+				res.Note = "查找记录失败"
+				results = append(results, res)
+				continue
+			}
+			if !ok {
+				replyError(ctx, "验签失败：%s：这是外部兼容模式生成的原始二进制 .sig，本机找不到对应签名记录，无法恢复公钥和算法。\n\n请使用外部验证工具配合公钥 .pub 验证原文件；或让签名方切换「独立」模式重新签名生成可自动校对的 .sig。", sigName)
+				res.Note = "外部兼容原始签名（本机无记录）"
+				results = append(results, res)
+				continue
+			}
+			env = &rec.Envelope
+			sigID = rec.SigID
 		}
-		if !ok {
-			replyError(ctx, "验签失败：这是外部兼容模式生成的原始二进制 .sig，本机找不到对应签名记录，无法恢复公钥和算法。\n\n请使用外部验证工具配合公钥 .pub 验证原文件；或让签名方切换「独立」模式重新签名生成可自动校对的 .sig。")
-			return
+		// 配对：优先匹配尚未使用且文件名一致的源文件；否则取第一个剩余源文件以给出明确失败结果。
+		idx := -1
+		for i, src := range pending.Sources {
+			if !consumed[i] && src.FileName == env.FileName {
+				idx = i
+				break
+			}
 		}
-		env = &rec.Envelope
-		sigID = rec.SigID
+		if idx == -1 {
+			for i := range pending.Sources {
+				if !consumed[i] {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx == -1 {
+			reply(ctx, fmt.Sprintf("验签失败：%s：待验签原文件已全部校验完毕，没有可配对的原文件。", sigName))
+			res.Note = "无剩余原文件可配对"
+			results = append(results, res)
+			continue
+		}
+		src := pending.Sources[idx]
+		res.FileName = src.FileName
+		info, statErr := os.Stat(src.TempPath)
+		if statErr != nil || info.IsDir() {
+			replyError(ctx, "验签失败：%s：待验签原文件缓存已失效，请重新发送原文件并发送「文件验签」确认。", sigName)
+			res.Note = "原文件缓存失效"
+			results = append(results, res)
+			continue
+		}
+		if info.Size() > limitForMode(env.EffectiveMode()) {
+			reply(ctx, fmt.Sprintf("验签失败：%s：原文件过大：%d 字节（%s 模式上限 %d MiB）。", src.FileName, info.Size(), modeDisplay(env.EffectiveMode()), limitForMode(env.EffectiveMode())>>20))
+			res.Note = "原文件过大"
+			results = append(results, res)
+			continue
+		}
+		actualHash, actualSize, herr := hashFile(src.TempPath, env.EffectiveHashAlg())
+		if herr != nil {
+			replyError(ctx, "验签失败：%s：计算原文件摘要失败：%v", src.FileName, herr)
+			res.Note = "计算摘要失败"
+			results = append(results, res)
+			continue
+		}
+		cfg, serr := getStore().GetSettings(pending.ScopeID)
+		if serr != nil {
+			replyError(ctx, "读取签名设置失败：%v", serr)
+			res.Note = "读取设置失败"
+			results = append(results, res)
+			continue
+		}
+		job := verifyJob{scopeID: pending.ScopeID, cfg: cfg, actualName: src.FileName, mediaType: src.MediaType}
+		rec := &core.SignatureRecord{SigID: sigID, OwnerUID: uid, Envelope: *env}
+		if verifyTemp(ctx, uid, rec, src.TempPath, actualHash, actualSize, job) {
+			consumed[idx] = true
+			res.OK = true
+			res.Note = "验签通过"
+		} else {
+			res.Note = "验签失败"
+		}
+		results = append(results, res)
 	}
-	mode := env.EffectiveMode()
-	hashAlg := env.EffectiveHashAlg()
-	info, statErr := os.Stat(pending.TempPath)
-	if statErr != nil || info.IsDir() {
-		discardPendingIfMatch(pending.ScopeID, pending.UID, pending.TempPath)
-		replyError(ctx, "验签失败：待验签原文件缓存已失效，请重新发送原文件并发送「文件验签」确认。")
-		return
+	// 更新/消耗待验签缓存：成功的源文件删除；失败或尚未匹配的源文件保留用于重试。
+	// 以 TempPath 作为源文件身份进行匹配，不依赖 CreatedAt，避免并发/替换后残留缓存。
+	consumedPaths := map[string]bool{}
+	for i, src := range pending.Sources {
+		if i < len(consumed) && consumed[i] {
+			consumedPaths[src.TempPath] = true
+			_ = os.Remove(src.TempPath)
+		}
 	}
-	if info.Size() > limitForMode(mode) {
-		reply(ctx, fmt.Sprintf("验签失败：原文件过大：%d 字节（%s 模式上限 %d MiB）。", info.Size(), modeDisplay(mode), limitForMode(mode)>>20))
-		return
+	pendingMu.Lock()
+	if p := pendingVerifies[pendingKey(pending.ScopeID, pending.UID)]; p != nil {
+		remaining := make([]pendingSource, 0, len(p.Sources))
+		for _, src := range p.Sources {
+			if consumedPaths[src.TempPath] {
+				continue
+			}
+			remaining = append(remaining, src)
+		}
+		p.Sources = remaining
+		if len(remaining) == 0 && !p.WaitingSource {
+			delete(pendingVerifies, pendingKey(pending.ScopeID, pending.UID))
+		}
 	}
-	actualHash, actualSize, herr := hashFile(pending.TempPath, hashAlg)
-	if herr != nil {
-		replyError(ctx, "验签失败：计算原文件摘要失败：%v", herr)
-		return
-	}
-	cfg, serr := getStore().GetSettings(pending.ScopeID)
-	if serr != nil {
-		replyError(ctx, "读取签名设置失败：%v", serr)
-		return
-	}
-	job := verifyJob{scopeID: pending.ScopeID, cfg: cfg, actualName: pending.FileName, mediaType: pending.MediaType}
-	rec := &core.SignatureRecord{SigID: sigID, OwnerUID: uid, Envelope: *env}
-	if verifyTemp(ctx, uid, rec, pending.TempPath, actualHash, actualSize, job) {
-		discardPendingIfMatch(pending.ScopeID, pending.UID, pending.TempPath)
+	pendingMu.Unlock()
+	if len(sigs) > 1 {
+		var b strings.Builder
+		pass, fail := 0, 0
+		for _, r := range results {
+			if r.OK {
+				pass++
+			} else {
+				fail++
+			}
+		}
+		fmt.Fprintf(&b, "# 批量验签结果\n\n共 %d 个 .sig：通过 %d，失败 %d\n\n", len(results), pass, fail)
+		for _, r := range results {
+			mark := "✅"
+			if !r.OK {
+				mark = "❌"
+			}
+			if r.FileName != "" {
+				fmt.Fprintf(&b, "> - %s %s（.sig：%s）\n", mark, r.FileName, r.SigName)
+			} else {
+				fmt.Fprintf(&b, "> - %s .sig：%s（%s）\n", mark, r.SigName, r.Note)
+			}
+		}
+		reply(ctx, b.String())
 	}
 }
 
@@ -1686,54 +1906,45 @@ func handlePendingVerify(ctx *zero.Ctx, rest string) {
 		replyError(ctx, "%v", err)
 		return
 	}
+	scope := scopeIDForCtx(ctx)
 	uid := ctx.Event.UserID
+	var sources []nb.Attachment
+	if hasIdx {
+		att, prompt, cerr := chooseAttachment(ctx, idx, true, "文件验签 <序号>")
+		if cerr != nil {
+			replyError(ctx, "%v", cerr)
+			return
+		}
+		if prompt != "" {
+			reply(ctx, prompt)
+			return
+		}
+		if !isSigAttachment(att) {
+			sources = []nb.Attachment{att}
+		}
+	} else {
+		sources = collectNonSigAttachments(ctx)
+	}
+	if len(sources) == 0 {
+		// 先发送「文件验签」指令（不带原文件）：进入等待原文件状态，下一步上传源文件。
+		putPendingVerify(&pendingVerify{ScopeID: scope, UID: uid, WaitingSource: true})
+		reply(ctx, fmt.Sprintf("# 已进入文件验签流程\n\n请上传需要验签的原文件/图片（可一次上传多个，最多 %d 个）。\n\n机器人确认原文件后，会提示你上传对应的 .sig 签名文件（也支持批量上传）。", maxBatchVerifyFiles))
+		return
+	}
+	if len(sources) > maxBatchVerifyFiles {
+		replyError(ctx, "一次最多确认 %d 个待验签原文件（本次 %d 个），请分批发送。", maxBatchVerifyFiles, len(sources))
+		return
+	}
 	release, busy := tryStartJob(uid)
 	if release == nil {
 		replyError(ctx, "%s", busy)
 		return
 	}
-	started := false
-	defer func() {
-		if !started {
-			release()
-		}
-	}()
-	hint := "文件验签 <序号>"
-	att, prompt, err := chooseAttachment(ctx, idx, hasIdx, hint)
-	if err != nil {
-		replyError(ctx, "%v", err)
-		return
-	}
-	if prompt != "" {
-		reply(ctx, prompt)
-		return
-	}
-	if err := checkContentAttachment(att); err != nil {
-		replyError(ctx, "%v", err)
-		return
-	}
-	if int64(att.Size) > maxFileBytes {
-		replyError(ctx, "文件过大：%d 字节（当前上限 %d MiB）。", att.Size, maxFileBytes>>20)
-		return
-	}
-	fileName := cleanFileName(att.Filename)
-	mediaType := normalizeAttachmentMediaType(att)
-	scope := scopeIDForCtx(ctx)
-	reply(ctx, fmt.Sprintf("已受理文件验签任务\n待验签原文件：%s（%s，%d 字节）\n\n正在下载并确认原文件，随后会提示你上传对应的 .sig 签名文件。",
-		fileName, mediaType, att.Size))
-	started = true
-	attCopy := att
+	reply(ctx, fmt.Sprintf("已受理文件验签任务\n待验签原文件：%d 个\n\n正在下载并确认原文件，随后会提示你上传对应的 .sig 签名文件（支持批量上传）。", len(sources)))
+	sourcesCopy := append([]nb.Attachment(nil), sources...)
 	go func() {
 		defer release()
-		limit := limitForMode(core.ModeHash) // 先按流式上限下载；具体 .sig 模式上限在收到 .sig 后再校验
-		tmpPath, _, size, derr := downloadToTemp(attCopy, limit, core.HashSHA256)
-		if derr != nil {
-			replyError(ctx, "文件验签失败：下载原文件失败：%v", derr)
-			return
-		}
-		putPendingVerify(&pendingVerify{ScopeID: scope, UID: uid, TempPath: tmpPath, FileName: fileName, MediaType: mediaType, Size: size})
-		reply(ctx, fmt.Sprintf("已确认待验签文件\n文件：%s（%s，%d 字节）\n\n请上传对应的 .sig 签名文件（直接发送 .sig 附件即可）。\n收到 .sig 后会与这个原文件自动校对验签；请在 %d 分钟内上传。",
-			fileName, mediaType, size, int(pendingVerifyTTL/time.Minute)))
+		downloadAndStorePendingSources(ctx, scope, uid, sourcesCopy)
 	}()
 }
 

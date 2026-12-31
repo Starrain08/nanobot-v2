@@ -1191,3 +1191,104 @@ func TestEsignRepliesAreMarkdown(t *testing.T) {
 		t.Fatalf("markdown reply missing expected text: %q", out.Markdown.Content)
 	}
 }
+
+// 新增流程：先发送「文件验签」指令 → 再上传一批源文件 → 提示上传 .sig →
+// 一次上传多个 .sig，按文件名与已确认源文件配对并批量校对，返回总体结果。
+func TestEsignCommandFirstAndBatchVerify(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_BATCH_" + suffix
+	user := "U_ESIGN_BATCH_" + suffix
+	now := time.Now().Unix()
+
+	aData := []byte("batch verify file A: plain text payload")
+	bData := []byte("\x89PNG\r\n\x1a\nbatch verify image B payload with different bytes")
+	envA, fpA := mustExtSignatureRange(t, "ed25519", "K111111111111", "a.txt", "file", aData, now, now+3600)
+	envB, fpB := mustExtSignatureRange(t, "ml-dsa-65", "K222222222222", "b.png", "image/png", bData, now, now+3600)
+	sigA, _ := core.MarshalEnvelope(envA)
+	sigB, _ := core.MarshalEnvelope(envB)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a.txt":
+			_, _ = w.Write(aData)
+		case "/b.png":
+			_, _ = w.Write(bData)
+		case "/a.sig":
+			_, _ = w.Write(sigA)
+		case "/b.sig":
+			_, _ = w.Write(sigB)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	sourceAtts := []esignAttachment{
+		{ContentType: "file", Filename: "a.txt", URL: srv.URL + "/a.txt", Size: len(aData)},
+		{ContentType: "image/png", Filename: "b.png", URL: srv.URL + "/b.png", Size: len(bData)},
+	}
+	sigAtts := []esignAttachment{
+		{ContentType: "file", Filename: "a.sig", URL: srv.URL + "/a.sig", Size: len(sigA)},
+		{ContentType: "file", Filename: "b.sig", URL: srv.URL + "/b.sig", Size: len(sigB)},
+	}
+
+	// 先信任两个外部公钥（个人操作）。
+	esignSayWait(t, h, group, user, "签名设置 信任指纹 "+fpA+" K111111111111", nil, "已信任公钥指纹")
+	esignSayWait(t, h, group, user, "签名设置 信任指纹 "+fpB+" K222222222222", nil, "已信任公钥指纹")
+
+	// 1) 先发送指令（不带附件）→ 进入等待原文件状态。
+	esignFeed(t, h, group, user, "文件验签", nil)
+	got := esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	for _, want := range []string{"请上传需要验签的原文件", "最多 20 个", ".sig", "批量上传"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("command-first prompt missing %q: %q", want, got)
+		}
+	}
+
+	// 2) 后发送源文件（一次两个，不带指令）→ 自动作为本批次待验签原文件。
+	esignFeed(t, h, group, user, "", sourceAtts)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	for _, want := range []string{"已确认待验签文件", "共 2 个", "a.txt", "b.png", "可一次上传多个", "批量校对"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("batch source confirm missing %q: %q", want, got)
+		}
+	}
+
+	// 3) 一次上传两个 .sig（无指令）→ 按文件名配对批量验签。
+	esignFeed(t, h, group, user, "", sigAtts)
+	got = esignCollectUntil(t, h, "批量验签结果", 30*time.Second)
+	for _, want := range []string{"已收到签名文件 .sig", "本次上传：2 个", "待确认原文件共 2 个", "待验签原文件：a.txt", "待验签原文件：b.png", "验签通过", "# 批量验签结果", "共 2 个 .sig：通过 2，失败 0", "✅ a.txt（.sig：a.sig）", "✅ b.png（.sig：b.sig）"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("batch verify missing %q: %q", want, got)
+		}
+	}
+	waitTempClean(t)
+
+	// 批量全部成功后待验签缓存已消耗；再次直接上传 .sig 会提示先确认原文件。
+	esignFeed(t, h, group, user, "", sigAtts[:1])
+	got = esignCollectUntil(t, h, "尚未确认待验签文件", 10*time.Second)
+	if !strings.Contains(got, "文件验签") {
+		t.Fatalf("pending sources should be consumed after batch success: %q", got)
+	}
+
+	// 4) 分两批上传 .sig（单批单个）也应复用同一批已确认的源文件：先确认 2 个源文件，
+	//    再分别上传 a.sig、b.sig；每个成功后只消耗对应源文件。
+	//    第一轮已成功验过同一批签名，这里关闭重放保护以便复用同一批 .sig 测分批上传。
+	esignSayWaitRole(t, h, group, user, "admin", "签名设置 重放保护 关闭", nil, "签名设置已更新")
+	esignFeed(t, h, group, user, "文件验签", sourceAtts)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	if !strings.Contains(got, "已确认待验签文件") {
+		t.Fatalf("direct command with multiple attachments should confirm batch: %q", got)
+	}
+	esignFeed(t, h, group, user, "", sigAtts[:1])
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "a.txt") {
+		t.Fatalf("first sig should match a.txt: %q", got)
+	}
+	// b.sig 仍可对剩余 b.png 校对
+	esignFeed(t, h, group, user, "", sigAtts[1:])
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "b.png") {
+		t.Fatalf("second sig should match remaining b.png: %q", got)
+	}
+	waitTempClean(t)
+}
