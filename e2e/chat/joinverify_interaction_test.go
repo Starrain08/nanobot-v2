@@ -9,6 +9,7 @@ package chat_test
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,34 @@ import (
 // interaction 构造一条群聊按钮回调。
 func interaction(t *testing.T, h *harness, group, member, data string) {
 	t.Helper()
+	action := data
+	if !strings.HasPrefix(data, "jv:") {
+		// 新题面按钮 data 带会话令牌 jv:<token>:<action>；从该群最近发出的键盘里
+		// 找对应动作的真实 data，模拟用户点击当前题面按钮。题面异步发送，
+		// 这里稍等它出现在假平台请求记录里。
+		re := regexp.MustCompile(`jv:[0-9a-f]+:` + regexp.QuoteMeta(data))
+		deadline := time.Now().Add(3 * time.Second)
+		for action == data {
+			reqs := h.fp.Requests()
+			for i := len(reqs) - 1; i >= 0; i-- {
+				r := reqs[i]
+				if r.Method != "POST" || !strings.Contains(r.Path, "/groups/"+group+"/messages") {
+					continue
+				}
+				if m := re.FindString(string(r.Body)); m != "" {
+					action = m
+					break
+				}
+			}
+			if action != data {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("找不到群 %s 题面里动作 %q 的令牌按钮（题面可能还没发出）", group, data)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	h.n++
 	raw, err := json.Marshal(map[string]interface{}{
 		"id": fmt.Sprintf("EVT_IV%d", h.n), "op": 0, "s": h.n, "t": "INTERACTION_CREATE",
@@ -35,7 +64,7 @@ func interaction(t *testing.T, h *harness, group, member, data string) {
 			"data": map[string]interface{}{
 				"type": 11,
 				"resolved": map[string]interface{}{
-					"button_data": data, "button_id": data,
+					"button_data": action, "button_id": action,
 				},
 			},
 		},
@@ -54,6 +83,15 @@ func TestJoinVerifyInteractionDrivesState(t *testing.T) {
 	// 管理员自己开一道测试题
 	if got := h.sayAs(t, "G_JV", "U_JV", "admin", "/测试入群验证", 20*time.Second); got == "" {
 		t.Fatal("测试入群验证没有回复")
+	}
+	// 等异步发送的题面先到达并清掉，后续断言只读取本次点击触发的回复。
+	for {
+		select {
+		case <-h.fp.Sent:
+			continue
+		case <-time.After(500 * time.Millisecond):
+		}
+		break
 	}
 
 	// 点「重置」：会话存在才会有回复
@@ -356,4 +394,162 @@ func TestJoinVerifySubmitEchoesSelectionBeforeJudging(t *testing.T) {
 	expectPrompt("已清空选择")
 	click("submit")
 	expectPrompt("还没有选择任何格子")
+}
+
+// 第二次点「提交」必须真正判卷并给出回复（用户反馈：确认后点提交无任何反应）。
+// 单选一个格子必然是错的（题目答案 2~6 个），所以第二次提交应回复“答案不对”并换题，
+// 且会话仍然存活，可以继续操作。
+func TestJoinVerifySecondSubmitJudgesAndReplies(t *testing.T) {
+	h := newHarness(t)
+	group := fmt.Sprintf("G_JV_SECOND_%d", time.Now().UnixNano())
+	user := "U_JV_SECOND"
+	if got := h.sayAs(t, group, user, "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+	for {
+		select {
+		case <-h.fp.Sent:
+			continue
+		case <-time.After(500 * time.Millisecond):
+		}
+		break
+	}
+	waitFor := func(substr string, timeout time.Duration) string {
+		t.Helper()
+		deadline := time.After(timeout)
+		for {
+			select {
+			case r := <-h.fp.Sent:
+				raw := string(r.Body)
+				if strings.Contains(raw, substr) {
+					return raw
+				}
+			case <-deadline:
+				t.Fatalf("未收到包含 %q 的回复", substr)
+			}
+		}
+	}
+	interaction(t, h, group, user, "cell:A1")
+	time.Sleep(150 * time.Millisecond)
+	interaction(t, h, group, user, "submit")
+	waitFor("当前已选：A1", 5*time.Second)
+	interaction(t, h, group, user, "submit")
+	raw := waitFor("答案不对", 8*time.Second)
+	if !strings.Contains(raw, "还剩 2 次机会") {
+		t.Fatalf("第二次提交判卷回复不对: %s", raw)
+	}
+	if !strings.Contains(raw, `"keyboard"`) {
+		t.Fatalf("判错后应换题并带新按钮: %s", raw)
+	}
+	interaction(t, h, group, user, "reset")
+	waitFor("已清空选择", 5*time.Second)
+}
+
+// 旧题面/伪造令牌的按钮不能操作当前会话，并且用户要收到明确提示。
+func TestJoinVerifyStaleTokenIgnored(t *testing.T) {
+	h := newHarness(t)
+	group := fmt.Sprintf("G_JV_TOKEN_%d", time.Now().UnixNano())
+	user := "U_JV_TOKEN"
+	if got := h.sayAs(t, group, user, "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+	for {
+		select {
+		case <-h.fp.Sent:
+			continue
+		case <-time.After(500 * time.Millisecond):
+		}
+		break
+	}
+	interaction(t, h, group, user, "jv:0000000000000000:submit")
+	select {
+	case r := <-h.fp.Sent:
+		if !strings.Contains(string(r.Body), "旧题面") {
+			t.Fatalf("旧令牌按钮提示不对: %s", r.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("旧令牌按钮没有提示")
+	}
+	// 当前令牌的按钮仍然可用，证明旧令牌没有破坏会话。
+	interaction(t, h, group, user, "reset")
+	select {
+	case r := <-h.fp.Sent:
+		if !strings.Contains(string(r.Body), "已清空选择") {
+			t.Fatalf("重置回复不对: %s", r.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("重置没有回复")
+	}
+}
+
+// 超时结束会话后，再点旧按钮不能静默无响应：应提示验证已结束。
+func TestJoinVerifyTimeoutEndsSessionWithNotice(t *testing.T) {
+	h := newHarness(t)
+	group := fmt.Sprintf("G_JV_TIMEOUT_%d", time.Now().UnixNano())
+	user := "U_JV_TIMEOUT"
+	if got := h.sayAs(t, group, user, "admin", "/入群验证超时 1", 5*time.Second); !strings.Contains(got, "1 秒") {
+		t.Fatalf("设置超时失败: %q", got)
+	}
+	if got := h.sayAs(t, group, user, "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+	waitFor := func(substr string, timeout time.Duration) string {
+		t.Helper()
+		deadline := time.After(timeout)
+		for {
+			select {
+			case r := <-h.fp.Sent:
+				raw := string(r.Body)
+				if strings.Contains(raw, substr) {
+					return raw
+				}
+			case <-deadline:
+				t.Fatalf("未收到包含 %q 的回复", substr)
+			}
+		}
+	}
+	waitFor("验证超时", 6*time.Second)
+	interaction(t, h, group, user, "submit")
+	raw := waitFor("本次入群验证已结束", 5*time.Second)
+	if !strings.Contains(raw, "已结束或按钮已失效") {
+		t.Fatalf("超时后按钮提示异常: %s", raw)
+	}
+}
+
+// 关闭入群验证时要取消该群所有待验证会话、停止重试，再点旧按钮提示已结束。
+func TestJoinVerifyDisableCancelsPendingSessions(t *testing.T) {
+	h := newHarness(t)
+	group := fmt.Sprintf("G_JV_DISABLE_%d", time.Now().UnixNano())
+	user := "U_JV_DISABLE"
+	if got := h.sayAs(t, group, user, "admin", "/开启入群验证", 5*time.Second); got == "" {
+		t.Fatal("开启入群验证没有回复")
+	}
+	if got := h.sayAs(t, group, user, "admin", "/测试入群验证", 20*time.Second); got == "" {
+		t.Fatal("测试入群验证没有回复")
+	}
+	for {
+		select {
+		case <-h.fp.Sent:
+			continue
+		case <-time.After(500 * time.Millisecond):
+		}
+		break
+	}
+	got := h.sayAs(t, group, user, "admin", "/关闭入群验证", 5*time.Second)
+	if !strings.Contains(got, "已取消 1 个待验证会话") {
+		t.Fatalf("关闭时未清理会话: %q", got)
+	}
+	status := h.sayAs(t, group, user, "admin", "/入群验证状态", 5*time.Second)
+	if !strings.Contains(status, "入群验证：关闭") || !strings.Contains(status, "当前待验证：0 人") {
+		t.Fatalf("关闭后状态异常: %q", status)
+	}
+	interaction(t, h, group, user, "submit")
+	select {
+	case r := <-h.fp.Sent:
+		if !strings.Contains(string(r.Body), "本次入群验证已结束") {
+			t.Fatalf("关闭后旧按钮提示异常: %s", r.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("关闭后旧按钮静默无响应")
+	}
 }

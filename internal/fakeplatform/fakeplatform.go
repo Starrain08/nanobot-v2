@@ -171,7 +171,7 @@ func (p *Platform) token(w http.ResponseWriter, r *http.Request) {
 // interaction 处理互动事件响应 PUT /interactions/{id}。
 func (p *Platform) interaction(w http.ResponseWriter, r *http.Request) {
 	body := p.record(r)
-	rec := Request{Method: r.Method, Path: r.URL.Path, Body: body}
+	rec := Request{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone(), Body: body}
 	select {
 	case p.Acked <- rec:
 	default:

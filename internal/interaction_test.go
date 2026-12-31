@@ -43,6 +43,10 @@ func TestInteractionAutoAck(t *testing.T) {
 		if !strings.Contains(rec.Path, "/interactions/1b13d569-4610-4ab9-bc51-feecc5def6d4") {
 			t.Fatalf("回应路径不对: %s", rec.Path)
 		}
+		// 官方 SDK 要求携带 X-Callback-AppID，否则客户端会报“请求第三方失败”。
+		if got := rec.Header.Get("X-Callback-AppID"); got != "7000" {
+			t.Fatalf("X-Callback-AppID = %q, want %q", got, "7000")
+		}
 		var body struct {
 			Code int `json:"code"`
 		}

@@ -117,6 +117,16 @@ func NewClient(base string, tm *TokenManager) *Client {
 // The platform returns err_code inside a 200 response, so the body is always
 // inspected before out is trusted.
 func (c *Client) Do(ctx context.Context, method, path string, body interface{}, out interface{}) error {
+	return c.do(ctx, method, path, body, out, nil)
+}
+
+// DoWithHeaders 与 Do 相同，但额外附加请求头（例如互动事件响应必需的
+// X-Callback-AppID）。
+func (c *Client) DoWithHeaders(ctx context.Context, method, path string, body interface{}, out interface{}, headers map[string]string) error {
+	return c.do(ctx, method, path, body, out, headers)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body interface{}, out interface{}, headers map[string]string) error {
 	tok, err := c.Token.Get(ctx)
 	if err != nil {
 		return err
@@ -134,6 +144,11 @@ func (c *Client) Do(ctx context.Context, method, path string, body interface{}, 
 		return err
 	}
 	req.Header.Set("Authorization", "QQBot "+tok)
+	for k, v := range headers {
+		if k != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}

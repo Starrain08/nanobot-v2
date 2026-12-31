@@ -148,6 +148,15 @@ func (a *interactionAcks) claim(id string) bool {
 	return true
 }
 
+// release 在 ACK 请求失败时撤销 claim，允许后续（例如自动重试）再次发送。
+// 平台规定同一 interaction_id 成功回应后只能回应一次，所以只在"没有成功送达"
+// 时释放；成功后仍由 claim 去重。
+func (a *interactionAcks) release(id string) {
+	a.mu.Lock()
+	delete(a.seen, id)
+	a.mu.Unlock()
+}
+
 // RespondInteraction 回应一次互动事件。
 //
 // code 用本文件里的 InteractionOK 等常量。同一个 interaction_id 第二次调用
@@ -159,8 +168,39 @@ func (b *Bot) RespondInteraction(ctx context.Context, interactionID string, code
 	if b.iacts != nil && !b.iacts.claim(interactionID) {
 		return nil
 	}
-	return b.api.Do(ctx, "PUT", "/interactions/"+interactionID,
-		map[string]int{"code": code}, nil)
+	// 官方 botgo SDK 在回应互动事件时必须携带 X-Callback-AppID；缺少该头时
+	// 平台无法把 ACK 与机器人关联，QQ 客户端会提示“请求第三方失败”。
+	// 即使某些场景下服务端宽容接受，缺头也不符合协议，必须显式发送。
+	err := b.api.DoWithHeaders(ctx, "PUT", "/interactions/"+interactionID,
+		map[string]int{"code": code}, nil,
+		map[string]string{"X-Callback-AppID": b.AppID()})
+	if err != nil && b.iacts != nil {
+		b.iacts.release(interactionID)
+	}
+	return err
+}
+
+// autoAckInteraction 自动回应互动事件：先让出 delay（给插件留出自定义 ACK 的
+// 机会），失败时撤销 claim 并短暂重试。QQ 客户端等待 ACK 的窗口很短，一次
+// 网络抖动就会提示“请求第三方失败”；这里最多尝试 3 次并记录最终错误。
+func (b *Bot) autoAckInteraction(id string, code int, delay time.Duration) {
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := b.RespondInteraction(cctx, id, code)
+		cancel()
+		if err == nil {
+			return
+		}
+		if attempt == 3 {
+			b.log.Warnf("interaction %s ack(%d) failed after %d attempts: %v", id, code, attempt, err)
+			return
+		}
+		b.log.Warnf("interaction %s ack(%d) attempt %d failed: %v; retrying", id, code, attempt, err)
+		time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
+	}
 }
 
 // interactionTypeOf 解析互动事件的 type（外层 d.type）。

@@ -45,24 +45,31 @@ func TestCancelOnLeaveAndStaleTimer(t *testing.T) {
 func TestSubmitConfirmStageAndSelectedFormat(t *testing.T) {
 	key := sessionKey{gid: 1, uid: 2}
 	s := newerSession(key)
-	if s.submitStage() {
+	if s.submitStage("E2") {
 		t.Fatal("第一次提交应进入待确认而不是直接判卷")
 	}
-	if !s.submitStage() {
+	if !s.submitStage("E2") {
 		t.Fatal("第二次提交应确认判卷")
 	}
-	if s.submitStage() {
+	if s.submitStage("E2") {
 		t.Fatal("判卷后 confirming 应复位，下一次提交重新进入确认")
 	}
 	// 有待确认时修改格子，应取消待确认。
-	s.submitStage()
+	s.submitStage("E2")
 	s.toggle("E2")
-	if s.submitStage() {
+	if s.submitStage("E2、E3") {
 		t.Fatal("修改选择后应取消上一次待确认，首次提交只回显")
 	}
 	s.clear()
-	if s.submitStage() {
+	if s.submitStage("E2") {
 		t.Fatal("reset/clear 后应取消待确认")
+	}
+	// 确认必须对应同一份选区：确认后选区签名不一致时重新进入确认，不能直接判卷。
+	if s.submitStage("A1") {
+		t.Fatal("首次提交应进入确认")
+	}
+	if s.submitStage("A1、B1") {
+		t.Fatal("选区签名变化后必须重新确认")
 	}
 	if got := formatSelectedCells(map[string]bool{"E2": true, "C2": true}); got != "C2、E2" {
 		t.Fatalf("已选回显排序/格式 = %q, want %q", got, "C2、E2")

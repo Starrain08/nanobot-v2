@@ -1,7 +1,6 @@
 package nb
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -928,23 +927,12 @@ func (b *Bot) onInteraction(p *Payload) {
 		if code, handled := interactionAckDecision(ackInfo); handled {
 			// 插件在 emit 前已同步给出非默认 ACK code（例如无权限 code=4）：
 			// 由基座直接发送该 code，不再安排下面的自动 code=0。
-			go func(id string, ackCode int) {
-				cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				if err := b.RespondInteraction(cctx, id, ackCode); err != nil {
-					b.log.Warnf("interaction %s custom ack(%d): %v", id, ackCode, err)
-				}
-			}(ev.ID, code)
+			go b.autoAckInteraction(ev.ID, code, 0)
 		} else {
 			go func(id string) {
 				// 让出一小段时间：插件若想回"无权限/操作频繁"，通常会在事件分发后
 				// 立刻调用 RespondInteraction；谁先 claim 谁发请求，避免两边抢。
-				time.Sleep(120 * time.Millisecond)
-				cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				if err := b.RespondInteraction(cctx, id, InteractionOK); err != nil {
-					b.log.Warnf("interaction %s ack: %v", id, err)
-				}
+				b.autoAckInteraction(id, InteractionOK, 120*time.Millisecond)
 			}(ev.ID)
 		}
 	}

@@ -14,7 +14,8 @@ import (
 
 func TestJoinVerifySettingsCommands(t *testing.T) {
 	h := newHarness(t)
-	group := "G_JV_SETTINGS"
+	// 每个测试进程使用独立群，避免上一次运行留在 data/JoinVerify 的配置污染默认值断言。
+	group := fmt.Sprintf("G_JV_SETTINGS_%d", time.Now().UnixNano())
 
 	got := h.sayAs(t, group, "U_JV_ADM", "admin", "/入群验证禁言 开启", 5*time.Second)
 	if got == "" || !strings.Contains(got, "入群禁言已开启") {
