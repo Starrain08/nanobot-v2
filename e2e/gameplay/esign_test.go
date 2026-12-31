@@ -697,7 +697,7 @@ func TestEsignExternalCompatibleSetting(t *testing.T) {
 		t.Fatalf("compat setting reply unexpected: %q", got)
 	}
 	got = esignSayWait(t, h, group, admin, "签名设置", nil, "当前签名设置")
-	if !strings.Contains(got, "外部兼容") || !strings.Contains(got, "兼容（兼容/compatible）") {
+	if !strings.Contains(got, "外部兼容") || !strings.Contains(got, "兼容（compatible）") {
 		t.Fatalf("settings view missing compat: %q", got)
 	}
 	// 生成密钥：公钥附件应为 SPKI PEM
@@ -900,7 +900,7 @@ func esignClickButton(t *testing.T, h *harness, group, user, data, want string) 
 	return esignCollectUntil(t, h, want, 10*time.Second)
 }
 
-// 帮助/算法/设置：按钮回调直接返回精简 Markdown，算法与设置使用代码块。
+// 帮助/算法/设置：按钮回调直接返回精简 Markdown，算法与设置使用短代码块。
 func TestEsignHelpCallbackButtonsAndCodeBlocks(t *testing.T) {
 	h := newHarness(t)
 	suffix := fmt.Sprint(time.Now().UnixNano())
@@ -908,34 +908,73 @@ func TestEsignHelpCallbackButtonsAndCodeBlocks(t *testing.T) {
 	user := "U_ESIGN_CB_" + suffix
 
 	got := esignClickButton(t, h, group, user, "esign:settings", "## 签名设置")
-	for _, want := range []string{"## 签名设置", "```text", "当前签名设置", "哈希算法", "SHA-256", "legacy", "Prehash", "密钥信任", "重放保护", "外部兼容", "签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "签名设置 prehash 兼容|标准", "签名设置 密钥信任 严格|首次信任|宽松", "签名设置 重放保护 开启|关闭", "签名设置 外部兼容 独立|兼容", "信任指纹", "信任列表", "```"} {
+	for _, want := range []string{"## 签名设置", "```text", "当前签名设置", "哈希算法", "SHA-256", "legacy", "Prehash", "密钥信任", "重放保护", "有效期", "外部兼容",
+		"签名设置 哈希算法 SHA-256", "签名设置 哈希算法 SHA-384", "签名设置 哈希算法 SHA-512",
+		"签名设置 prehash 兼容", "签名设置 prehash 标准",
+		"签名设置 密钥信任 严格", "签名设置 密钥信任 首次信任", "签名设置 密钥信任 宽松",
+		"签名设置 重放保护 开启", "签名设置 重放保护 关闭",
+		"签名设置 外部兼容 独立", "签名设置 外部兼容 兼容",
+		"签名设置 信任指纹", "签名设置 信任密钥", "签名设置 取消信任", "签名设置 信任列表", "```"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("设置按钮回复缺少 %q: %q", want, got)
 		}
 	}
+	assertReadableCodeBlocks(t, "签名设置", got, 8, 36)
 	got = esignClickButton(t, h, group, user, "esign:algorithms", "## 签名算法")
-	for _, want := range []string{"## 签名算法", "```text", "【经典非对称】", "【后量子】", "ed25519", "Ed25519 曲线签名", "ecdsa-p256", "ECDSA NIST P-256", "rsa-pss-3072", "RSA-PSS 3072", "ml-dsa-44", "ML-DSA 格密码", "ml-dsa-65", "ML-DSA 格密码", "ml-dsa-87", "slh-dsa-sha2-128s", "SLH-DSA 哈希签名", "slh-dsa-sha2-128f", "```"} {
+	for _, want := range []string{"## 签名算法", "### 经典非对称", "### 后量子", "```text", "ed25519", "Ed25519 签名", "ecdsa-p256", "P-256/SHA-256", "ecdsa-p384", "P-384/SHA-384", "rsa-pss-2048", "RSA-PSS 2048", "rsa-pss-3072", "RSA-PSS 3072", "ml-dsa-44", "ML-DSA 安全级 2", "ml-dsa-65", "ML-DSA 安全级 3", "ml-dsa-87", "ML-DSA 安全级 5", "slh-dsa-sha2-128s", "SLH-DSA 小较慢", "slh-dsa-sha2-128f", "SLH-DSA 快较大"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("算法按钮回复缺少 %q: %q", want, got)
 		}
 	}
-	// 每个算法一行代码块内容
-	for _, id := range []string{"ed25519", "ecdsa-p256", "ecdsa-p384", "rsa-pss-2048", "rsa-pss-3072", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "slh-dsa-sha2-128s", "slh-dsa-sha2-128f"} {
-		if !strings.Contains(got, id) {
-			t.Fatalf("算法代码块缺少 %s: %q", id, got)
-		}
-	}
+	assertReadableCodeBlocks(t, "签名算法", got, 6, 36)
 	got = esignClickButton(t, h, group, user, "esign:help", "# 文件签名帮助")
 	if !strings.Contains(got, "## 常用指令") || !strings.Contains(got, "<qqbot-cmd-input ") {
 		t.Fatalf("帮助按钮回复不是帮助 markdown: %q", got)
 	}
-	// 直接发送「签名设置」与「签名算法」也返回代码块 Markdown（保持命令与按钮一致）。
+	// 直接发送「签名设置」与「签名算法」也返回短代码块 Markdown（保持命令与按钮一致）。
 	got = esignSayWait(t, h, group, user, "签名设置", nil, "## 签名设置")
 	if !strings.Contains(got, "```text") || !strings.Contains(got, "当前签名设置") {
 		t.Fatalf("签名设置直接回复 code block unexpected: %q", got)
 	}
+	assertReadableCodeBlocks(t, "签名设置(指令)", got, 8, 36)
 	got = esignSayWait(t, h, group, user, "签名算法", nil, "## 签名算法")
-	if !strings.Contains(got, "```text") || !strings.Contains(got, "Ed25519 曲线签名") {
+	if !strings.Contains(got, "```text") || !strings.Contains(got, "Ed25519 签名") {
 		t.Fatalf("签名算法直接回复 code block unexpected: %q", got)
+	}
+	assertReadableCodeBlocks(t, "签名算法(指令)", got, 6, 36)
+}
+
+// assertReadableCodeBlocks 校验 Markdown 中的每个 fenced code block：
+// 行数不超过 maxLines（避免 QQ 折叠「查看全部」），每行显示宽度不超过 maxCols
+// （ASCII=1，中文/全角=2，避免手机端自动折行）。
+func assertReadableCodeBlocks(t *testing.T, name, md string, maxLines, maxCols int) {
+	t.Helper()
+	parts := strings.Split(md, "```text\n")
+	if len(parts) < 2 {
+		t.Fatalf("%s 没有 text 代码块: %q", name, md)
+	}
+	for i := 1; i < len(parts); i++ {
+		seg := parts[i]
+		j := strings.Index(seg, "\n```")
+		if j < 0 {
+			t.Fatalf("%s 第 %d 个代码块未闭合: %q", name, i, md)
+		}
+		lines := strings.Split(strings.TrimSuffix(seg[:j], "\n"), "\n")
+		if len(lines) > maxLines {
+			t.Fatalf("%s 第 %d 个代码块 %d 行超过 %d 行（会被 QQ 折叠）: %q", name, i, len(lines), maxLines, seg[:j])
+		}
+		for _, ln := range lines {
+			w := 0
+			for _, r := range ln {
+				if r > 0x7F {
+					w += 2
+				} else {
+					w++
+				}
+			}
+			if w > maxCols {
+				t.Fatalf("%s 第 %d 个代码块行宽 %d 超过 %d（会折行）: %q", name, i, w, maxCols, ln)
+			}
+		}
 	}
 }

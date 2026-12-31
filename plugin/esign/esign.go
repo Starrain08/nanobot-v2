@@ -416,47 +416,53 @@ func helpMarkdown() string {
 func shortAlgorithmNote(id string) string {
 	switch id {
 	case "ed25519":
-		return "Ed25519 曲线签名（RFC 8032）"
+		return "Ed25519 签名"
 	case "ecdsa-p256":
-		return "ECDSA NIST P-256 + SHA-256"
+		return "P-256/SHA-256"
 	case "ecdsa-p384":
-		return "ECDSA NIST P-384 + SHA-384"
+		return "P-384/SHA-384"
 	case "rsa-pss-2048":
-		return "RSA-PSS 2048 位 + SHA-256"
+		return "RSA-PSS 2048"
 	case "rsa-pss-3072":
-		return "RSA-PSS 3072 位 + SHA-256"
+		return "RSA-PSS 3072"
 	case "ml-dsa-44":
-		return "ML-DSA 格密码，安全级别 2（FIPS 204）"
+		return "ML-DSA 安全级 2"
 	case "ml-dsa-65":
-		return "ML-DSA 格密码，安全级别 3（FIPS 204）"
+		return "ML-DSA 安全级 3"
 	case "ml-dsa-87":
-		return "ML-DSA 格密码，安全级别 5（FIPS 204）"
+		return "ML-DSA 安全级 5"
 	case "slh-dsa-sha2-128s":
-		return "SLH-DSA 哈希签名，签名小较慢（FIPS 205）"
+		return "SLH-DSA 小较慢"
 	case "slh-dsa-sha2-128f":
-		return "SLH-DSA 哈希签名，快速较大（FIPS 205）"
+		return "SLH-DSA 快较大"
 	default:
 		return ""
 	}
 }
 
+// algorithmMarkdown 输出短行代码块：每块 ≤6 行、每行 ≤34 显示列，
+// 避免 QQ 代码块在手机端自动折行或被折叠成「查看全部」。
 func algorithmMarkdown() string {
-	var b strings.Builder
-	b.WriteString("## 签名算法\n\n")
-	b.WriteString("```text\n")
-	family := ""
-	for _, a := range core.ListAlgorithms() {
-		if a.Family != family {
-			if family != "" {
-				b.WriteString("\n")
-			}
-			family = a.Family
-			b.WriteString("【" + family + "】\n")
-		}
-		fmt.Fprintf(&b, "%-18s %s\n", a.ID, shortAlgorithmNote(a.ID))
+	groups := []struct {
+		family string
+		title  string
+	}{
+		{"经典非对称", "经典非对称（Ed25519 / ECDSA / RSA-PSS）"},
+		{"后量子", "后量子（FIPS 204 / FIPS 205）"},
 	}
-	b.WriteString("```\n\n")
-	b.WriteString("用「签名密钥生成 <算法> [标签]」创建对应密钥。")
+	var b strings.Builder
+	b.WriteString("## 签名算法\n")
+	for _, g := range groups {
+		b.WriteString("\n### " + g.title + "\n```text\n")
+		for _, a := range core.ListAlgorithms() {
+			if a.Family != g.family {
+				continue
+			}
+			fmt.Fprintf(&b, "%-17s %s\n", a.ID, shortAlgorithmNote(a.ID))
+		}
+		b.WriteString("```\n")
+	}
+	b.WriteString("\n签名密钥生成 <算法> [标签]")
 	return b.String()
 }
 
@@ -469,35 +475,61 @@ func sendAlgorithms(ctx *zero.Ctx, outerEventID string) {
 }
 
 func settingsCurrentBlock(scope int64, cfg core.ScopeSettings) string {
-	ext := "独立（独立/independent）"
-	if cfg.ExternalCompat == core.ExternalCompatible {
-		ext = "兼容（兼容/compatible）"
+	pre := "兼容"
+	if cfg.Prehash == core.PrehashStandard {
+		pre = "标准"
 	}
-	return fmt.Sprintf("当前签名设置\n作用域     : %d\n哈希算法   : %s（%s）\nPrehash    : %s（%s）\n密钥信任   : %s（%s）\n重放保护   : %s（%s）\n有效期     : %d 秒（%s）\n外部兼容   : %s",
-		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, prehashDisplay(cfg.Prehash), cfg.Prehash, trustDisplay(cfg.KeyTrust), cfg.KeyTrust, replayDisplay(cfg.Replay), cfg.Replay, cfg.TTLSeconds, (time.Duration(cfg.TTLSeconds) * time.Second).String(), ext)
+	trust := "严格"
+	switch cfg.KeyTrust {
+	case core.KeyTrustTOFU:
+		trust = "首次信任"
+	case core.KeyTrustOff:
+		trust = "宽松"
+	}
+	replay := "开启"
+	if cfg.Replay == core.ReplayOff {
+		replay = "关闭"
+	}
+	ext := "独立（independent）"
+	if cfg.ExternalCompat == core.ExternalCompatible {
+		ext = "兼容（compatible）"
+	}
+	return fmt.Sprintf("作用域     : %d\n哈希算法   : %s（%s）\nPrehash    : %s（%s）\n密钥信任   : %s（%s）\n重放保护   : %s（%s）\n有效期     : %d 秒\n外部兼容   : %s",
+		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, pre, cfg.Prehash, trust, cfg.KeyTrust, replay, cfg.Replay, cfg.TTLSeconds, ext)
 }
 
+// settingsOverviewMarkdown 按功能拆成多个短代码块（≤8 行、每行 ≤35 显示列），
+// 代码块内只放可直接复制的一行一条指令，解释文字放块外，保证手机端可读。
 func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) string {
 	var b strings.Builder
-	b.WriteString("## 签名设置\n\n```text\n")
+	b.WriteString("## 签名设置\n\n当前签名设置：\n```text\n")
 	b.WriteString(settingsCurrentBlock(scope, cfg))
-	b.WriteString("\n```\n\n设置指令（代码块可直接复制）：\n\n```text\n")
-	b.WriteString("# 摘要 / prehash / 信任 / 重放 / 有效期 / 外部兼容\n")
-	b.WriteString("签名设置 哈希算法 SHA-256|SHA-384|SHA-512    新签名的摘要算法\n")
-	b.WriteString("签名设置 prehash 兼容|标准                    标准=HashML-DSA/HashSLH-DSA/Ed25519ph\n")
-	b.WriteString("签名设置 密钥信任 严格|首次信任|宽松          验签信任策略\n")
-	b.WriteString("签名设置 重放保护 开启|关闭                   同签名一次使用\n")
-	b.WriteString("签名设置 有效期 24h                           v2 签名有效期\n")
-	b.WriteString("签名设置 外部兼容 独立|兼容                   兼容=标准原始 .sig + SPKI PEM .pub\n\n")
-	b.WriteString("# 个人信任列表（任何用户可操作）\n")
-	b.WriteString("签名设置 信任指纹 <16位指纹> [密钥编号]\n")
-	b.WriteString("签名设置 信任密钥 <本地密钥编号>\n")
+	b.WriteString("\n```\n\n### 摘要与 prehash\n```text\n")
+	b.WriteString("签名设置 哈希算法 SHA-256\n")
+	b.WriteString("签名设置 哈希算法 SHA-384\n")
+	b.WriteString("签名设置 哈希算法 SHA-512\n")
+	b.WriteString("签名设置 prehash 兼容\n")
+	b.WriteString("签名设置 prehash 标准\n")
+	b.WriteString("```\n标准 prehash：HashML-DSA / HashSLH-DSA / Ed25519ph。\n\n")
+	b.WriteString("### 安全策略\n```text\n")
+	b.WriteString("签名设置 密钥信任 严格\n")
+	b.WriteString("签名设置 密钥信任 首次信任\n")
+	b.WriteString("签名设置 密钥信任 宽松\n")
+	b.WriteString("签名设置 重放保护 开启\n")
+	b.WriteString("签名设置 重放保护 关闭\n")
+	b.WriteString("签名设置 外部兼容 独立\n")
+	b.WriteString("签名设置 外部兼容 兼容\n")
+	b.WriteString("签名设置 有效期 24h\n")
+	b.WriteString("```\n有效期范围：1 分钟 ~ 30 天。\n\n")
+	b.WriteString("### 个人信任列表\n```text\n")
+	b.WriteString("签名设置 信任指纹 <指纹> [密钥编号]\n")
+	b.WriteString("签名设置 信任密钥 <密钥编号>\n")
 	b.WriteString("签名设置 取消信任 <指纹|密钥编号>\n")
 	b.WriteString("签名设置 信任列表\n")
-	b.WriteString("```\n\n")
+	b.WriteString("```\n")
 	adminNote := "群聊修改安全选项需管理员/超管；私聊本人即可。"
 	if list, err := getStore().ListTrusted(uid); err == nil {
-		fmt.Fprintf(&b, "你的个人信任公钥：%d 个。%s\n\n%s", len(list), adminNote, "设置指令：`签名设置 哈希算法 ...` 或点击下方「签名算法」查看算法列表。")
+		fmt.Fprintf(&b, "你的个人信任公钥：%d 个。%s\n", len(list), adminNote)
 	} else {
 		fmt.Fprintf(&b, "%s\n", adminNote)
 	}
@@ -505,7 +537,7 @@ func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) st
 }
 
 func settingsUpdatedMarkdown(scope int64, cfg core.ScopeSettings) string {
-	return "## 签名设置已更新\n\n```text\n" + settingsCurrentBlock(scope, cfg) + "\n```"
+	return "## 签名设置已更新\n\n当前签名设置：\n```text\n" + settingsCurrentBlock(scope, cfg) + "\n```"
 }
 
 func sendSettingsOverview(ctx *zero.Ctx, scope int64, cfg core.ScopeSettings, outerEventID string) {
