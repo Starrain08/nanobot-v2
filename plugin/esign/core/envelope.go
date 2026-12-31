@@ -64,6 +64,11 @@ type Envelope struct {
 	// FileNameSigned 为 nil（旧签名/默认）或 true 表示文件名纳入签名范围；
 	// false 表示文件名不纳入签名范围（改名后仍可验签）。
 	FileNameSigned *bool `json:"file_name_signed,omitempty"`
+	// 图片弱派生匹配（仅图片签名流程使用；不影响强签名逐字节校验路径）。
+	ImageMatchMode string `json:"image_match_mode,omitempty"` // weak | hybrid
+	VisualAlg      string `json:"visual_alg,omitempty"`
+	VisualDigest   string `json:"visual_digest,omitempty"` // sha256(visual_data 原始字节)
+	VisualData     string `json:"visual_data,omitempty"`   // base64 视觉参考数据
 }
 
 // IsFileNameSigned 返回文件名是否纳入签名保护范围（默认纳入）。
@@ -111,6 +116,9 @@ type signedManifest struct {
 	SignGroupID    int64  `json:"sign_group_id,omitempty"`
 	SignGroupName  string `json:"sign_group_name,omitempty"`
 	FileNameSigned *bool  `json:"file_name_signed,omitempty"`
+	ImageMatchMode string `json:"image_match_mode,omitempty"`
+	VisualAlg      string `json:"visual_alg,omitempty"`
+	VisualDigest   string `json:"visual_digest,omitempty"`
 }
 
 // ManifestBytes 返回 v2 规范化元数据清单的确定性 JSON 字节。
@@ -144,6 +152,9 @@ func (e *Envelope) ManifestBytes() []byte {
 		SignGroupID:    e.SignGroupID,
 		SignGroupName:  e.SignGroupName,
 		FileNameSigned: flag,
+		ImageMatchMode: e.ImageMatchMode,
+		VisualAlg:      e.VisualAlg,
+		VisualDigest:   e.VisualDigest,
 	}
 	raw, _ := json.Marshal(&m)
 	return raw
@@ -267,6 +278,10 @@ func (e *Envelope) Normalize() {
 	e.Nonce = strings.ToLower(strings.TrimSpace(e.Nonce))
 	e.SignerName = strings.TrimSpace(e.SignerName)
 	e.SignGroupName = strings.TrimSpace(e.SignGroupName)
+	e.ImageMatchMode = strings.ToLower(strings.TrimSpace(e.ImageMatchMode))
+	e.VisualAlg = strings.ToLower(strings.TrimSpace(e.VisualAlg))
+	e.VisualDigest = strings.ToLower(strings.TrimSpace(e.VisualDigest))
+	e.VisualData = strings.TrimSpace(e.VisualData)
 	if e.HashAlg == "" {
 		e.HashAlg = HashSHA256
 	}
@@ -367,6 +382,28 @@ func ParseEnvelope(data []byte) (*Envelope, *Algorithm, []byte, []byte, error) {
 		if _, err := hex.DecodeString(env.Nonce); err != nil {
 			return nil, nil, nil, nil, errors.New("签名文件中的 nonce 不是十六进制")
 		}
+		if env.ImageMatchMode != "" && env.ImageMatchMode != ImageModeWeak && env.ImageMatchMode != ImageModeHybrid {
+			return nil, nil, nil, nil, fmt.Errorf("不支持的图片签名模式: %q", env.ImageMatchMode)
+		}
+		if env.VisualAlg != "" || env.VisualDigest != "" || env.VisualData != "" || env.ImageMatchMode != "" {
+			if env.ImageMatchMode != ImageModeWeak && env.ImageMatchMode != ImageModeHybrid {
+				return nil, nil, nil, nil, errors.New("视觉签名缺少合法的 image_match_mode")
+			}
+			if env.VisualAlg != VisualAlgThumbNCC {
+				return nil, nil, nil, nil, fmt.Errorf("不支持的视觉参考算法: %q", env.VisualAlg)
+			}
+			if _, _, _, verr := decodeVisualPayload(env.VisualData); verr != nil {
+				return nil, nil, nil, nil, fmt.Errorf("签名文件中的视觉参考非法: %w", verr)
+			}
+			vraw, derr := base64.StdEncoding.DecodeString(env.VisualData)
+			if derr != nil {
+				return nil, nil, nil, nil, errors.New("签名文件中的视觉参考不是合法 base64")
+			}
+			vsum := sha256.Sum256(vraw)
+			if env.VisualDigest != hex.EncodeToString(vsum[:]) {
+				return nil, nil, nil, nil, errors.New("签名文件中的视觉参考摘要不匹配")
+			}
+		}
 		if env.Mode == ModeFile {
 			if env.MetadataSignature == "" {
 				return nil, nil, nil, nil, errors.New("整文件签名缺少元数据签名")
@@ -410,7 +447,11 @@ type SignParams struct {
 	SignerName      string
 	SignGroupID     int64
 	SignGroupName   string
-	ExcludeFileName bool // true：文件名不纳入签名范围
+	ExcludeFileName bool   // true：文件名不纳入签名范围
+	ImageMatchMode  string // weak | hybrid（图片弱派生匹配）；空=强签名
+	VisualAlg       string
+	VisualDigest    string
+	VisualData      string
 }
 
 // SignArtifact 生成 v2 信封：元数据清单 + 内容摘要 + 时间/nonce 全部纳入签名保护。
@@ -468,6 +509,10 @@ func SignArtifact(p SignParams) (*Envelope, error) {
 		SignGroupID:    p.SignGroupID,
 		SignGroupName:  p.SignGroupName,
 		FileNameSigned: fileNameSigned,
+		ImageMatchMode: strings.ToLower(strings.TrimSpace(p.ImageMatchMode)),
+		VisualAlg:      strings.ToLower(strings.TrimSpace(p.VisualAlg)),
+		VisualDigest:   strings.ToLower(strings.TrimSpace(p.VisualDigest)),
+		VisualData:     strings.TrimSpace(p.VisualData),
 	}
 	if mode == ModeFile {
 		if len(p.Data) == 0 {

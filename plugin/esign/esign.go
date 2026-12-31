@@ -78,6 +78,7 @@ var (
 			"签名设置 有效期 24h|无限\n" +
 			"签名设置 外部兼容 独立|兼容\n" +
 			"签名设置 文件名签名 纳入|不纳入\n" +
+			"签名设置 图片签名 强签名|弱派生匹配|混合\n" +
 			"签名设置 信任指纹 <指纹> [密钥编号]\n" +
 			"签名设置 信任密钥 <本地密钥编号>\n" +
 			"签名设置 取消信任 <指纹|密钥编号>\n" +
@@ -311,6 +312,20 @@ func modeDisplay(mode string) string {
 	}
 }
 
+// envelopeModeDisplay 展示信封的签名模式（视觉集合含弱/混合图片模式）。
+func envelopeModeDisplay(env *core.Envelope) string {
+	if env != nil && env.VisualAlg != "" {
+		if env.ImageMatchMode == core.ImageModeHybrid {
+			return "混合图片签名（hybrid）"
+		}
+		return "弱派生匹配签名（weak）"
+	}
+	if env == nil {
+		return modeDisplay(core.ModeHash)
+	}
+	return modeDisplay(env.EffectiveMode())
+}
+
 func prehashDisplay(p string) string {
 	if p == core.PrehashStandard {
 		return "标准 prehash（HashML-DSA/HashSLH-DSA/Ed25519ph/标准ECDSA-RSA）"
@@ -491,6 +506,7 @@ func helpMarkdown() string {
 	b.WriteString("- 验签支持先发「文件验签」再传原文件，或引用原文件发送确认；确认原文件后上传一个或多个 .sig 批量校对（单批最多 20 个）。\n")
 	b.WriteString("- 附件与指令放在同一条消息，或引用刚发送的附件消息；多附件按提示加序号。\n")
 	b.WriteString("- 修改群设置需管理员/超管；个人信任列表任何用户可操作。\n")
+	b.WriteString("- 图片签名模式：强签名只按原字节校验；弱派生匹配/混合可对裁切压缩后的图片做弱视觉匹配（非强证明）。\n")
 	b.WriteString("- 独立模式仅本插件可验签；兼容模式输出标准原始 .sig 与 SPKI PEM 公钥。\n")
 	b.WriteString("- 语音/视频暂不参与签名。\n")
 	return b.String()
@@ -555,12 +571,19 @@ func settingsCurrentList(scope int64, cfg core.ScopeSettings) string {
 	if cfg.FileNameSigned == core.FileNameSignedExclude {
 		fileSigned = "不纳入（exclude）"
 	}
+	imageMode := "强签名（strong）"
+	switch cfg.ImageMode {
+	case core.ImageModeWeak:
+		imageMode = "弱派生匹配（weak）"
+	case core.ImageModeHybrid:
+		imageMode = "混合（hybrid）"
+	}
 	ttlText := fmt.Sprintf("%d 秒", cfg.TTLSeconds)
 	if cfg.TTLSeconds == core.TTLInfinite {
 		ttlText = "永久有效（无限期）"
 	}
-	return fmt.Sprintf("> - 作用域：%d\n> - 哈希算法：%s（%s）\n> - Prehash：%s（%s）\n> - 密钥信任：%s（%s）\n> - 重放保护：%s（%s）\n> - 有效期：%s\n> - 外部兼容：%s\n> - 文件名签名：%s\n",
-		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, pre, cfg.Prehash, trust, cfg.KeyTrust, replay, cfg.Replay, ttlText, ext, fileSigned)
+	return fmt.Sprintf("> - 作用域：%d\n> - 哈希算法：%s（%s）\n> - Prehash：%s（%s）\n> - 密钥信任：%s（%s）\n> - 重放保护：%s（%s）\n> - 有效期：%s\n> - 外部兼容：%s\n> - 文件名签名：%s\n> - 图片签名：%s\n",
+		scope, hashDisplay(cfg.HashAlg), cfg.HashAlg, pre, cfg.Prehash, trust, cfg.KeyTrust, replay, cfg.Replay, ttlText, ext, fileSigned, imageMode)
 }
 
 func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) string {
@@ -577,6 +600,7 @@ func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) st
 		{"签名设置 重放保护 ", "签名设置 重放保护 开启|关闭", "同一签名只能成功使用一次"},
 		{"签名设置 外部兼容 ", "签名设置 外部兼容 独立|兼容", "兼容=标准原始 .sig + SPKI PEM .pub"},
 		{"签名设置 文件名签名 ", "签名设置 文件名签名 纳入|不纳入", "不纳入后改名仍可通过，内容/媒体类型仍校验"},
+		{"签名设置 图片签名 ", "签名设置 图片签名 强签名|弱派生匹配|混合", "仅图片且独立流式hash签名生效；弱/混合支持裁切压缩后的弱视觉匹配"},
 		{"签名设置 有效期 ", "签名设置 有效期 24h|无限", "自定义 30m/2h/7d/1w 等，或 无限（永久有效）"},
 	}
 	for i, it := range items {
@@ -964,6 +988,16 @@ func handleSettings(ctx *zero.Ctx, rest string) {
 			return
 		}
 		cfg.ExternalCompat = mode
+	case "图片签名", "图片模式", "image", "image_mode":
+		if !needArg(2) {
+			return
+		}
+		im, ierr := core.NormalizeImageMode(fields[1])
+		if ierr != nil {
+			replyError(ctx, "%v", ierr)
+			return
+		}
+		cfg.ImageMode = im
 	case "文件名签名", "文件名", "filename", "filename_signed":
 		if !needArg(2) {
 			return
@@ -1292,6 +1326,7 @@ type signJob struct {
 	groupID         int64
 	groupName       string
 	excludeFileName bool
+	imageMode       string
 }
 
 const pendingSignTTL = 10 * time.Minute
@@ -1311,6 +1346,7 @@ type pendingSign struct {
 	GroupID         int64
 	GroupName       string
 	ExcludeFileName bool
+	ImageMode       string
 	CreatedAt       time.Time
 }
 
@@ -1471,6 +1507,7 @@ func handlePendingSignUpload(ctx *zero.Ctx) {
 		mode: pending.Mode, hashAlg: pending.HashAlg, prehash: pending.Prehash, ttlSecond: pending.TTLSeconds,
 		external: pending.External, signerUID: pending.SignerUID, signerName: pending.SignerName,
 		groupID: pending.GroupID, groupName: pending.GroupName, excludeFileName: pending.ExcludeFileName,
+		imageMode: pending.ImageMode,
 	}
 	alg, _ := core.Lookup(rec.Algorithm)
 	algName := rec.Algorithm
@@ -1555,6 +1592,7 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 			HashAlg: cfg.HashAlg, Prehash: cfg.Prehash, TTLSeconds: cfg.TTLSeconds, External: external,
 			SignerUID: signerUID, SignerName: signerName, GroupID: groupID, GroupName: groupName,
 			ExcludeFileName: cfg.FileNameSigned == core.FileNameSignedExclude,
+			ImageMode:       cfg.ImageMode,
 		})
 		alg, _ := core.Lookup(rec.Algorithm)
 		algName := rec.Algorithm
@@ -1595,7 +1633,7 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 	mediaType := normalizeAttachmentMediaType(att)
 	job := signJob{mode: mode, hashAlg: cfg.HashAlg, prehash: cfg.Prehash, ttlSecond: cfg.TTLSeconds, external: external,
 		signerUID: signerUID, signerName: signerName, groupID: groupID, groupName: groupName,
-		excludeFileName: cfg.FileNameSigned == core.FileNameSignedExclude}
+		excludeFileName: cfg.FileNameSigned == core.FileNameSignedExclude, imageMode: cfg.ImageMode}
 	alg, _ := core.Lookup(rec.Algorithm)
 	algName := rec.Algorithm
 	if alg != nil {
@@ -1642,7 +1680,34 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 		ExcludeFileName: job.excludeFileName,
 	}
 	var env *core.Envelope
-	if job.mode == core.ModeExternal {
+	// 图片弱派生匹配/混合模式分支：仅在独立模式 + 流式哈希（hash）+ 图片附件时生效；
+	// 非图片、整文件模式、外部兼容模式仍走原有强签名。
+	weakImage := (job.imageMode == core.ImageModeWeak || job.imageMode == core.ImageModeHybrid) &&
+		job.mode == core.ModeHash && !job.external && strings.HasPrefix(strings.ToLower(mediaType), "image/")
+	if weakImage {
+		const weakImageMaxBytes = 64 << 20
+		if size > weakImageMaxBytes {
+			replyError(ctx, "图片弱派生匹配签名失败：图片超过 %d MiB，无法解码生成视觉参考；请缩小图片或切换「图片签名 强签名」。", weakImageMaxBytes>>20)
+			return
+		}
+		raw, rerr := os.ReadFile(tmpPath)
+		if rerr != nil {
+			replyError(ctx, "后台签名失败：读取图片失败：%v", rerr)
+			return
+		}
+		valg, vdig, vdata, verr := core.BuildVisualReference(raw)
+		if verr != nil {
+			replyError(ctx, "图片弱派生匹配签名失败：%v（可切换「图片签名 强签名」使用强签名）", verr)
+			return
+		}
+		params.ImageMatchMode = job.imageMode
+		params.VisualAlg, params.VisualDigest, params.VisualData = valg, vdig, vdata
+		env, err = core.SignArtifact(params)
+		if err != nil {
+			replyError(ctx, "后台签名失败：%v", err)
+			return
+		}
+	} else if job.mode == core.ModeExternal {
 		wholeFileSem <- struct{}{}
 		func() {
 			defer func() { <-wholeFileSem }()
@@ -1710,10 +1775,21 @@ func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att 
 	}
 	if env.EffectiveMode() == core.ModeExternal {
 		reply(ctx, fmt.Sprintf("签名成功（外部兼容）\n签名编号：%s\n签名模式：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内部摘要（%s）：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n\n外部兼容输出：\n- 签名文件 %s：标准原始二进制 detached 签名（无插件 JSON 包装）。\n- 公钥文件 %s.pub（用「签名公钥 %s」导出）：标准 SPKI PEM 公钥（PUBLIC KEY）。\n- 验证：用外部工具按算法标准用「原文件 + .sig + .pub」验证。Ed25519/ML-DSA/SLH-DSA 为原始文件字节的 pure 签名；ECDSA/RSA-PSS 使用 %s 对原文件做标准哈希签名。\n- 外部验证器只验证原文件签名；把原文件 + .sig 发给本插件会自动检查元数据/有效期/信任/重放。\n- 临时缓存已删除。",
-			sigRec.SigID, modeDisplay(env.EffectiveMode()), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, hashDisplay(env.HashAlg), env.Digest, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), env.Nonce, sigFileDisplayName(fileName), env.KeyID, env.KeyID, hashDisplay(env.HashAlg)))
+			sigRec.SigID, envelopeModeDisplay(env), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, hashDisplay(env.HashAlg), env.Digest, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), env.Nonce, sigFileDisplayName(fileName), env.KeyID, env.KeyID, hashDisplay(env.HashAlg)))
 	} else {
-		reply(ctx, fmt.Sprintf("签名成功\n签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n\n已签入元数据清单（文件名/媒体类型/大小/摘要/算法/指纹/时间/nonce）；临时缓存已删除。\n签名文件见下方附件（%s）。\n验签：把原文件和本 .sig 一起发送即可自动验签（无需指令）。",
-			sigRec.SigID, modeDisplay(env.EffectiveMode()), hashDisplay(env.HashAlg), prehashDisplay(env.Prehash), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, env.Digest, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), env.Nonce, sigFileDisplayName(fileName)))
+		signNote := "已签入元数据清单（文件名/媒体类型/大小/摘要/算法/指纹/时间/nonce）；临时缓存已删除。"
+		verifyHint := "验签：把原文件和本 .sig 一起发送即可自动验签（无需指令）。"
+		if env.VisualAlg != "" {
+			if env.ImageMatchMode == core.ImageModeHybrid {
+				signNote = "已签入强签名元数据清单与视觉参考（thumb-ncc-v1）；临时缓存已删除。"
+				verifyHint = "验签：先按原字节做严格强签名校验；若图片经过裁切/压缩导致强签名不匹配，会回退到弱派生匹配并明确标注“非强证明”。"
+			} else {
+				signNote = "已签入视觉参考（thumb-ncc-v1）；临时缓存已删除。"
+				verifyHint = "验签：该签名为图片弱派生匹配模式，按裁切/压缩后的视觉相似度判断（非原字节强证明）。"
+			}
+		}
+		reply(ctx, fmt.Sprintf("签名成功\n签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n\n%s\n签名文件见下方附件（%s）。\n%s",
+			sigRec.SigID, envelopeModeDisplay(env), hashDisplay(env.HashAlg), prehashDisplay(env.Prehash), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, fileName, mediaType, env.FileSize, env.Digest, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), env.Nonce, signNote, sigFileDisplayName(fileName), verifyHint))
 	}
 	sendFile(ctx, sigFileDisplayName(fileName), sigData)
 }
@@ -1775,7 +1851,7 @@ func handleImport(ctx *zero.Ctx, rest string) {
 		legacyNote = "\n注意：这是旧版 v1 信封，不含 v2 元数据/时间/nonce，无法做时间与重放保护。"
 	}
 	reply(ctx, fmt.Sprintf("签名导入成功\n签名编号：%s\n格式：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s%s\n\n下一步：把原文件和此 .sig 一起发送即可自动验签。外部公钥默认未信任，验签前请确认指纹并发送「签名设置 信任指纹 %s %s」。",
-		rec.SigID, rec.Envelope.Format, modeDisplay(rec.Envelope.EffectiveMode()), hashDisplay(rec.Envelope.EffectiveHashAlg()), prehashDisplay(rec.Envelope.EffectivePrehash()), algName, rec.Algorithm, rec.KeyID, rec.Envelope.KeyFingerprint, orNone(rec.FileName), orNone(rec.Envelope.ContentType), rec.FileSize, rec.Envelope.ContentDigest(), fmtUnix(rec.Envelope.IssuedAt), fmtExpiry(rec.Envelope.ExpiresAt), orNone(rec.Envelope.Nonce), legacyNote, rec.Envelope.KeyFingerprint, rec.KeyID))
+		rec.SigID, rec.Envelope.Format, envelopeModeDisplay(&rec.Envelope), hashDisplay(rec.Envelope.EffectiveHashAlg()), prehashDisplay(rec.Envelope.EffectivePrehash()), algName, rec.Algorithm, rec.KeyID, rec.Envelope.KeyFingerprint, orNone(rec.FileName), orNone(rec.Envelope.ContentType), rec.FileSize, rec.Envelope.ContentDigest(), fmtUnix(rec.Envelope.IssuedAt), fmtExpiry(rec.Envelope.ExpiresAt), orNone(rec.Envelope.Nonce), legacyNote, rec.Envelope.KeyFingerprint, rec.KeyID))
 }
 
 // ---------- 待验签原文件与 .sig 上传流程（支持先指令后文件 + 批量） ----------
@@ -2143,7 +2219,7 @@ func runPendingBatchVerify(ctx *zero.Ctx, uid int64, pending pendingVerify, sigs
 			continue
 		}
 		if info.Size() > limitForMode(env.EffectiveMode()) {
-			reply(ctx, fmt.Sprintf("验签失败：%s：原文件过大：%d 字节（%s 模式上限 %d MiB）。", src.FileName, info.Size(), modeDisplay(env.EffectiveMode()), limitForMode(env.EffectiveMode())>>20))
+			reply(ctx, fmt.Sprintf("验签失败：%s：原文件过大：%d 字节（%s 模式上限 %d MiB）。", src.FileName, info.Size(), envelopeModeDisplay(env), limitForMode(env.EffectiveMode())>>20))
 			res.Note = "原文件过大"
 			results = append(results, res)
 			continue
@@ -2412,6 +2488,8 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 	env := &rec.Envelope
 	mode := env.EffectiveMode()
 	hashAlg := env.EffectiveHashAlg()
+	weakMatched := false
+	weakScore, weakThreshold := 0.0, 0.0
 
 	var res core.VerifyFlags
 	var err error
@@ -2445,14 +2523,48 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 		algName = alg.Display
 	}
 	common := fmt.Sprintf("签名编号：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s",
-		rec.SigID, modeDisplay(mode), hashDisplay(hashAlg), prehashDisplay(env.EffectivePrehash()), algName, env.Algorithm, env.KeyID, fp)
+		rec.SigID, envelopeModeDisplay(env), hashDisplay(hashAlg), prehashDisplay(env.EffectivePrehash()), algName, env.Algorithm, env.KeyID, fp)
 
-	if !res.ContentMatch {
+	// 弱派生匹配 / 混合模式分支：
+	//   weak  ：只做视觉参考匹配（裁切/压缩后可识别，结果为弱验证，不冒充强签名）；
+	//   hybrid：先走上方强签名路径，只有强签名不通过（内容/元数据/签名任一失败）才回退弱匹配。
+	weakMode := env.ImageMatchMode
+	exactStrongOK := res.CryptoValid && res.ContentMatch && res.MetadataMatch
+	if weakMode == core.ImageModeWeak || (weakMode == core.ImageModeHybrid && !exactStrongOK) {
+		data, rerr := os.ReadFile(tmpPath)
+		if rerr != nil {
+			replyError(ctx, "验签出错：读取图片失败：%v", rerr)
+			return false
+		}
+		chk, verr := core.VerifyVisualArtifact(env, data)
+		if verr != nil {
+			replyError(ctx, "验签出错：弱派生匹配计算失败：%v", verr)
+			return false
+		}
+		if !chk.SignatureValid {
+			reply(ctx, fmt.Sprintf("验签失败：签名无效（签名文件或视觉参考可能被篡改）。\n%s\n文件：%s（%s，%d 字节）\n临时缓存已删除。", common, job.actualName, job.mediaType, actualSize))
+			return false
+		}
+		if !chk.VisualMatch {
+			title := "验签失败：强签名未通过，且弱派生匹配相似度不足。"
+			if weakMode == core.ImageModeWeak {
+				title = "验签失败：弱派生匹配相似度不足。"
+			}
+			reply(ctx, fmt.Sprintf("%s\n%s\n原文件：%s（%s，%d 字节）\n本次图片：%s（%s，%d 字节）\n本次内容摘要：%s\n视觉相似度：%.1f%%（阈值 %.1f%%）\n\n说明：弱派生匹配只表示图片视觉局部相关性，未达到阈值则不通过；该结果不等同于原文件强签名。临时缓存已删除。",
+				title, common, orNone(env.FileName), orNone(env.ContentType), env.FileSize, job.actualName, job.mediaType, actualSize, actualHash, chk.VisualScore*100, chk.Threshold*100))
+			return false
+		}
+		weakMatched = true
+		weakScore, weakThreshold = chk.VisualScore, chk.Threshold
+		res = core.VerifyFlags{ContentMatch: false, MetadataMatch: true, CryptoValid: true, Legacy: false}
+	}
+
+	if !weakMatched && !res.ContentMatch {
 		reply(ctx, fmt.Sprintf("验签失败：文件/图片内容与签名不一致。\n%s\n原文件：%s（%d 字节）\n签名时内容摘要：%s\n本次上传：%s（%d 字节）\n本次内容摘要：%s\n\n请确认上传的是与签名时完全相同的文件或图片。临时缓存已删除。",
 			common, orNone(env.FileName), env.FileSize, env.ContentDigest(), job.actualName, actualSize, actualHash))
 		return false
 	}
-	if !res.MetadataMatch {
+	if !weakMatched && !res.MetadataMatch {
 		signedMeta := fmt.Sprintf("签名时元数据：文件名=%s，媒体类型=%s", orNone(env.FileName), orNone(env.ContentType))
 		extra := "内容摘要相同，但元数据不在签名保护范围内则拒绝通过。"
 		if !env.IsFileNameSigned() {
@@ -2463,7 +2575,7 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 			common, signedMeta, job.actualName, job.mediaType, extra))
 		return false
 	}
-	if !res.CryptoValid {
+	if !weakMatched && !res.CryptoValid {
 		reply(ctx, fmt.Sprintf("验签失败：密码学签名无效（签名文件或元数据可能被篡改）。\n%s\n文件：%s（%s，%d 字节）\n内容摘要：%s\n临时缓存已删除。", common, job.actualName, job.mediaType, actualSize, actualHash))
 		return false
 	}
@@ -2546,6 +2658,15 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 	}
 	// 保存/更新签名索引，供结果里的「查看签名者信息」按钮按签名编号读取。
 	_, _ = getStore().SaveEnvelope(uid, env)
+	if weakMatched {
+		title := "弱派生匹配通过 ⚠️（非强签名）"
+		if env.ImageMatchMode == core.ImageModeHybrid {
+			title = "弱派生匹配通过（混合模式回退）⚠️"
+		}
+		replyWithSignerButton(ctx, fmt.Sprintf("%s\n%s\n原文件：%s（%s，%d 字节）\n原文件摘要：%s\n本次图片：%s（%s，%d 字节）\n本次内容摘要：%s\n视觉相似度：%.1f%%（弱匹配阈值 %.1f%%）\n签发时间：%s\n过期时间：%s\nNonce：%s\n%s%s%s\n\n说明：本次图片字节与原强签名不一致（可能经过裁切/压缩）。该结果属于弱派生匹配，仅表示与签名时的视觉参考高概率相似，不是原文件逐字节完整性或来源的密码学证明。临时缓存已删除。",
+			title, common, orNone(env.FileName), orNone(env.ContentType), env.FileSize, env.ContentDigest(), job.actualName, job.mediaType, actualSize, actualHash, weakScore*100, weakThreshold*100, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), orNone(env.Nonce), trustNote, replayNote, legacyNote), uid, rec.SigID)
+		return true
+	}
 	replyWithSignerButton(ctx, fmt.Sprintf("验签通过 ✅\n%s\n原文件：%s（%s）\n本次文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n%s%s%s\n\n说明：签名已同时验证元数据、内容摘要与密码学签名；请结合公钥指纹确认签名者身份。临时缓存已删除。",
 		common, orNone(env.FileName), orNone(env.ContentType), job.actualName, job.mediaType, actualSize, actualHash, fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), orNone(env.Nonce), trustNote, replayNote, legacyNote), uid, rec.SigID)
 	return true
@@ -2580,7 +2701,7 @@ func handleDetail(ctx *zero.Ctx, rest string) {
 		legacy = "\n注意：旧版 v1 信封（无元数据/时间/nonce 保护）"
 	}
 	reply(ctx, fmt.Sprintf("签名详情\n签名编号：%s\n格式：%s\n签名模式：%s\n摘要算法：%s\nPrehash：%s\n算法：%s（%s）\n密钥编号：%s\n公钥指纹：%s\n原文件：%s（%s）\n大小：%d 字节\n内容摘要：%s\n签发时间：%s\n过期时间：%s\nNonce：%s\n签名长度：%d 字节\n公钥长度：%d 字节\n创建时间：%s%s",
-		rec.SigID, env.Format, modeDisplay(env.EffectiveMode()), hashDisplay(env.EffectiveHashAlg()), prehashDisplay(env.EffectivePrehash()), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, orNone(env.FileName), orNone(env.ContentType), env.FileSize, env.ContentDigest(), fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), orNone(env.Nonce), len(sig), len(pub), fmtUnix(rec.CreatedAt), legacy))
+		rec.SigID, env.Format, envelopeModeDisplay(env), hashDisplay(env.EffectiveHashAlg()), prehashDisplay(env.EffectivePrehash()), algName, env.Algorithm, env.KeyID, env.KeyFingerprint, orNone(env.FileName), orNone(env.ContentType), env.FileSize, env.ContentDigest(), fmtUnix(env.IssuedAt), fmtExpiry(env.ExpiresAt), orNone(env.Nonce), len(sig), len(pub), fmtUnix(rec.CreatedAt), legacy))
 }
 
 // ---------- 下载、临时缓存与清理 ----------

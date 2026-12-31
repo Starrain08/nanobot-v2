@@ -27,6 +27,10 @@ const (
 
 	FileNameSignedInclude = "include" // 文件名纳入签名范围（默认）
 	FileNameSignedExclude = "exclude" // 文件名不纳入签名范围：改名不改内容仍可通过
+
+	ImageModeStrong = "strong" // 图片强签名：逐字节完整性强验签（默认）
+	ImageModeWeak   = "weak"   // 图片弱派生匹配：签入视觉参考，只做弱视觉匹配
+	ImageModeHybrid = "hybrid" // 混合：先强签名验证，失败后回退弱派生匹配并明确标注
 )
 
 // ScopeSettings 是群聊/私聊作用域内的签名安全设置。
@@ -38,6 +42,7 @@ type ScopeSettings struct {
 	TTLSeconds     int64  `json:"ttl_seconds,omitempty"`
 	ExternalCompat string `json:"external_compat,omitempty"`
 	FileNameSigned string `json:"filename_signed,omitempty"`
+	ImageMode      string `json:"image_mode,omitempty"`
 }
 
 // DefaultScopeSettings 返回默认设置。
@@ -50,6 +55,21 @@ func DefaultScopeSettings() ScopeSettings {
 		TTLSeconds:     DefaultTTLSeconds,
 		ExternalCompat: ExternalIndependent,
 		FileNameSigned: FileNameSignedInclude,
+		ImageMode:      ImageModeStrong,
+	}
+}
+
+// NormalizeImageMode 规范化图片签名模式：强签名 / 弱派生匹配 / 混合。
+func NormalizeImageMode(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "strong", "强签名", "强", "strong-image":
+		return ImageModeStrong, nil
+	case "weak", "弱派生匹配", "弱匹配", "弱派生", "弱":
+		return ImageModeWeak, nil
+	case "hybrid", "混合", "混合模式", "混合签名", "strong+weak":
+		return ImageModeHybrid, nil
+	default:
+		return "", fmt.Errorf("不支持的图片签名模式 %q（可选：强签名 / 弱派生匹配 / 混合）", s)
 	}
 }
 
@@ -161,7 +181,15 @@ func (s *ScopeSettings) Normalize() error {
 			return err
 		}
 	}
-	s.HashAlg, s.Prehash, s.KeyTrust, s.Replay, s.TTLSeconds, s.ExternalCompat, s.FileNameSigned = h, pre, trust, replay, ttl, compatMode, fileNameSigned
+	imageMode, err := NormalizeImageMode(s.ImageMode)
+	if err != nil {
+		if strings.TrimSpace(s.ImageMode) == "" {
+			imageMode = def.ImageMode
+		} else {
+			return err
+		}
+	}
+	s.HashAlg, s.Prehash, s.KeyTrust, s.Replay, s.TTLSeconds, s.ExternalCompat, s.FileNameSigned, s.ImageMode = h, pre, trust, replay, ttl, compatMode, fileNameSigned, imageMode
 	return nil
 }
 

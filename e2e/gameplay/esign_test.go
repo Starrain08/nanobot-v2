@@ -1,9 +1,14 @@
 package gameplay_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1627,5 +1632,245 @@ func TestEsignFileNameScopeSetting(t *testing.T) {
 	// 失败后待验签源文件缓存按设计保留供重试；发送新「文件验签」指令清理旧流程后再校验临时目录。
 	esignFeed(t, h, group, admin, "文件验签", nil)
 	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	waitTempClean(t)
+}
+
+func makeE2EImage(w, h int, seed int) image.Image {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{
+				uint8((x*255/w + seed*37) % 256),
+				uint8((y*255/h + seed*71) % 256),
+				uint8(((x+y)*255/(w+h) + seed*113) % 256), 255,
+			})
+		}
+	}
+	for y := 24; y < h-20; y += 5 {
+		for x := 24; x < w-20; x++ {
+			if (x/18+y/14+seed)%5 == 0 {
+				img.SetRGBA(x, y, color.RGBA{uint8(240 - seed*17), uint8(40 + seed*23), 80, 255})
+			}
+		}
+	}
+	for i := 0; i < 6; i++ {
+		cx := 60 + (i*53+seed*11)%(w-160)
+		cy := 55 + (i*37+seed*7)%(h-120)
+		for dy := -20; dy <= 20; dy++ {
+			for dx := -20; dx <= 20; dx++ {
+				if dx*dx+dy*dy <= 20*20 {
+					img.SetRGBA(cx+dx, cy+dy, color.RGBA{uint8(30 + i*35), 220, uint8(200 - i*25), 255})
+				}
+			}
+		}
+	}
+	return img
+}
+
+func encodeE2EPNG(t *testing.T, img image.Image) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// cropAndCompressE2E 裁切中间区域并重编码为低质量 JPEG，模拟平台裁切/压缩后的图片。
+func cropAndCompressE2E(t *testing.T, img image.Image, quality int) []byte {
+	t.Helper()
+	b := img.Bounds()
+	crop := image.Rect(b.Min.X+b.Dx()/5, b.Min.Y+b.Dy()/5, b.Max.X-b.Dx()/5, b.Max.Y-b.Dy()/5)
+	out := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
+	for y := 0; y < crop.Dy(); y++ {
+		for x := 0; x < crop.Dx(); x++ {
+			out.Set(x, y, img.At(crop.Min.X+x, crop.Min.Y+y))
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, out, &jpeg.Options{Quality: quality}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// esignExtractLastSig 从假平台捕获的文件上传请求中解出机器人刚上传的 .sig 内容。
+func esignExtractLastSig(t *testing.T, h *harness) []byte {
+	t.Helper()
+	reqs := h.fp.Requests()
+	for i := len(reqs) - 1; i >= 0; i-- {
+		if !strings.HasSuffix(reqs[i].Path, "/files") {
+			continue
+		}
+		var body struct {
+			FileName string `json:"file_name"`
+			FileData string `json:"file_data"`
+		}
+		_ = json.Unmarshal(reqs[i].Body, &body)
+		if strings.HasSuffix(body.FileName, ".sig") && body.FileData != "" {
+			data, err := base64.StdEncoding.DecodeString(body.FileData)
+			if err == nil && len(data) > 0 {
+				return data
+			}
+		}
+	}
+	t.Fatal("未从上传请求中找到机器人生成的 .sig 文件")
+	return nil
+}
+
+// 图片签名三种模式：强签名 / 弱派生匹配 / 混合；通过设置指令切换。
+func TestEsignImageSignModes(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_IMG_" + suffix
+	admin := "U_ESIGN_IMG_" + suffix
+
+	origImg := makeE2EImage(420, 300, 7)
+	origBytes := encodeE2EPNG(t, origImg)
+	cropBytes := cropAndCompressE2E(t, origImg, 35)
+	var weakSig, hybridSig, strongSig []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/orig.png":
+			_, _ = w.Write(origBytes)
+		case "/crop.jpg":
+			_, _ = w.Write(cropBytes)
+		case "/weak.sig":
+			_, _ = w.Write(weakSig)
+		case "/hybrid.sig":
+			_, _ = w.Write(hybridSig)
+		case "/strong.sig":
+			_, _ = w.Write(strongSig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	origAtt := []esignAttachment{{ContentType: "image/png", Filename: "orig.png", URL: srv.URL + "/orig.png", Size: len(origBytes)}}
+	cropAtt := []esignAttachment{{ContentType: "image/jpeg", Filename: "crop.jpg", URL: srv.URL + "/crop.jpg", Size: len(cropBytes)}}
+
+	// 生成密钥并关闭重放保护，便于同一混合签名反复验证强/弱两条路径。
+	got := esignSayWait(t, h, group, admin, "签名密钥生成 ed25519 图片模式测试", nil, "签名密钥已生成")
+	keyID := keyIDRE.FindString(got)
+	if keyID == "" {
+		t.Fatalf("no key id: %q", got)
+	}
+	esignSayWaitRole(t, h, group, admin, "admin", "签名设置 重放保护 关闭", nil, "签名设置已更新")
+
+	// 设置指令切换三种模式并显示在签名设置中。
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 图片签名 弱派生匹配", nil, "签名设置已更新")
+	if !strings.Contains(got, "图片签名：弱派生匹配（weak）") {
+		t.Fatalf("weak image setting not applied: %q", got)
+	}
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 图片签名 混合", nil, "签名设置已更新")
+	if !strings.Contains(got, "图片签名：混合（hybrid）") {
+		t.Fatalf("hybrid image setting not applied: %q", got)
+	}
+	got = esignSayWait(t, h, group, admin, "签名设置", nil, "## 签名设置")
+	if !strings.Contains(got, "图片签名：混合（hybrid）") || !decodeCmdTags(t, got)["签名设置 图片签名 强签名|弱派生匹配|混合"] {
+		t.Fatalf("settings view missing image mode: %q", got)
+	}
+
+	// ---- 弱派生匹配模式：签名图片，裁切+压缩后的 JPEG 仍应弱派生匹配通过。
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 图片签名 弱派生匹配", nil, "签名设置已更新")
+	esignFeed(t, h, group, admin, "文件签名 "+keyID, origAtt)
+	got = esignCollectUntil(t, h, "签名成功", 30*time.Second)
+	if !strings.Contains(got, "弱派生匹配签名（weak）") || !strings.Contains(got, "视觉参考") {
+		t.Fatalf("weak sign reply unexpected: %q", got)
+	}
+	weakSig = esignExtractLastSig(t, h)
+	weakEnv, _, _, _, err := core.ParseEnvelope(weakSig)
+	if err != nil {
+		t.Fatalf("parse weak sig: %v", err)
+	}
+	if weakEnv.ImageMatchMode != core.ImageModeWeak || weakEnv.VisualAlg != core.VisualAlgThumbNCC || weakEnv.VisualData == "" {
+		t.Fatalf("weak sig envelope missing visual fields: mode=%q alg=%q", weakEnv.ImageMatchMode, weakEnv.VisualAlg)
+	}
+	weakSigAtt := []esignAttachment{{ContentType: "file", Filename: "weak.sig", URL: srv.URL + "/weak.sig", Size: len(weakSig)}}
+	// 弱验证源文件用裁切压缩后的 crop.jpg（filename/content/size 均与签名时不同），仍应弱匹配通过。
+	esignFeed(t, h, group, admin, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	esignFeed(t, h, group, admin, "", cropAtt)
+	got = esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	if !strings.Contains(got, "crop.jpg") {
+		t.Fatalf("weak source confirm unexpected: %q", got)
+	}
+	esignFeed(t, h, group, admin, "", weakSigAtt)
+	got = esignCollectUntil(t, h, "弱派生匹配通过", 30*time.Second)
+	for _, want := range []string{"弱派生匹配通过", "非强签名", "弱派生匹配签名（weak）", "视觉相似度", "阈值", "不是原文件逐字节完整性"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("weak verify reply missing %q: %q", want, got)
+		}
+	}
+	waitTempClean(t)
+
+	// ---- 强签名模式：生成纯强签名信封（不含视觉参考），裁切+压缩后的图片必须失败。
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 图片签名 强签名", nil, "签名设置已更新")
+	if !strings.Contains(got, "图片签名：强签名（strong）") {
+		t.Fatalf("strong image setting not applied: %q", got)
+	}
+	esignFeed(t, h, group, admin, "文件签名 "+keyID, origAtt)
+	got = esignCollectUntil(t, h, "签名成功", 30*time.Second)
+	if !strings.Contains(got, "签名模式：流式哈希签名（hash）") {
+		t.Fatalf("strong sign reply unexpected: %q", got)
+	}
+	strongSig = esignExtractLastSig(t, h)
+	strongEnv, _, _, _, err := core.ParseEnvelope(strongSig)
+	if err != nil || strongEnv.VisualAlg != "" || strongEnv.ImageMatchMode != "" {
+		t.Fatalf("strong sig should not contain visual fields: %+v err=%v", strongEnv, err)
+	}
+	strongSigAtt := []esignAttachment{{ContentType: "file", Filename: "strong.sig", URL: srv.URL + "/strong.sig", Size: len(strongSig)}}
+	esignFeed(t, h, group, admin, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	esignFeed(t, h, group, admin, "", cropAtt)
+	esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	esignFeed(t, h, group, admin, "", strongSigAtt)
+	got = esignCollectUntil(t, h, "验签失败", 30*time.Second)
+	if !strings.Contains(got, "内容与签名不一致") {
+		t.Fatalf("strong mode should reject cropped image with content mismatch: %q", got)
+	}
+	// 失败后待验签源文件缓存保留；发送新指令清理旧流程。
+	esignFeed(t, h, group, admin, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	waitTempClean(t)
+
+	// ---- 混合模式：同一信封先强签名后弱回退。
+	got = esignSayWaitRole(t, h, group, admin, "admin", "签名设置 图片签名 混合", nil, "签名设置已更新")
+	esignFeed(t, h, group, admin, "文件签名 "+keyID, origAtt)
+	got = esignCollectUntil(t, h, "签名成功", 30*time.Second)
+	if !strings.Contains(got, "混合图片签名（hybrid）") || !strings.Contains(got, "回退到弱派生匹配") {
+		t.Fatalf("hybrid sign reply unexpected: %q", got)
+	}
+	hybridSig = esignExtractLastSig(t, h)
+	hybridEnv, _, _, _, err := core.ParseEnvelope(hybridSig)
+	if err != nil || hybridEnv.ImageMatchMode != core.ImageModeHybrid || hybridEnv.VisualData == "" {
+		t.Fatalf("hybrid sig envelope unexpected: %+v err=%v", hybridEnv, err)
+	}
+	hybridSigAtt := []esignAttachment{{ContentType: "file", Filename: "hybrid.sig", URL: srv.URL + "/hybrid.sig", Size: len(hybridSig)}}
+
+	// 混合模式 + 原图字节：强签名路径通过。
+	esignFeed(t, h, group, admin, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	esignFeed(t, h, group, admin, "", origAtt)
+	esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	esignFeed(t, h, group, admin, "", hybridSigAtt)
+	got = esignCollectUntil(t, h, "验签通过", 30*time.Second)
+	if !strings.Contains(got, "验签通过") || strings.Contains(got, "弱派生匹配通过") {
+		t.Fatalf("hybrid original should use strong path: %q", got)
+	}
+	waitTempClean(t)
+
+	// 混合模式 + 裁切压缩图：强签名失败，回退弱派生匹配并明确标注。
+	esignFeed(t, h, group, admin, "文件验签", nil)
+	esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	esignFeed(t, h, group, admin, "", cropAtt)
+	esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+	esignFeed(t, h, group, admin, "", hybridSigAtt)
+	got = esignCollectUntil(t, h, "弱派生匹配通过", 30*time.Second)
+	for _, want := range []string{"弱派生匹配通过（混合模式回退）", "混合图片签名（hybrid）", "视觉相似度", "不是原文件逐字节完整性"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("hybrid fallback reply missing %q: %q", want, got)
+		}
+	}
 	waitTempClean(t)
 }
