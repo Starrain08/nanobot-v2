@@ -359,7 +359,7 @@ func replayDisplay(r string) string {
 	if r == core.ReplayOff {
 		return "关闭（仅校验有效期）"
 	}
-	return "开启（一次使用+有效期）"
+	return "开启（作用域内每人一次）"
 }
 
 func fmtUnix(ts int64) string {
@@ -597,7 +597,7 @@ func settingsOverviewMarkdown(scope int64, cfg core.ScopeSettings, uid int64) st
 		{"签名设置 哈希算法 ", "签名设置 哈希算法 SHA-256|SHA-384|SHA-512", "新签名的摘要算法"},
 		{"签名设置 prehash ", "签名设置 prehash 兼容|标准", "标准=HashML-DSA / HashSLH-DSA / Ed25519ph"},
 		{"签名设置 密钥信任 ", "签名设置 密钥信任 严格|首次信任|宽松", "验签时的公钥信任策略"},
-		{"签名设置 重放保护 ", "签名设置 重放保护 开启|关闭", "同一签名只能成功使用一次"},
+		{"签名设置 重放保护 ", "签名设置 重放保护 开启|关闭", "同作用域内每个用户可验证同一签名各一次"},
 		{"签名设置 外部兼容 ", "签名设置 外部兼容 独立|兼容", "兼容=标准原始 .sig + SPKI PEM .pub"},
 		{"签名设置 文件名签名 ", "签名设置 文件名签名 纳入|不纳入", "不纳入后改名仍可通过，内容/媒体类型仍校验"},
 		{"签名设置 图片签名 ", "签名设置 图片签名 强签名|弱派生匹配|混合", "仅图片且独立流式hash签名生效；弱/混合支持裁切压缩后的弱视觉匹配"},
@@ -2614,13 +2614,13 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 			return false
 		}
 		if job.cfg.Replay == core.ReplayStrict {
-			used, uerr := getStore().IsSignatureUsed(job.scopeID, rec.SigID)
+			used, uerr := getStore().IsSignatureUsed(job.scopeID, uid, rec.SigID)
 			if uerr != nil {
 				replyError(ctx, "读取重放记录失败：%v", uerr)
 				return false
 			}
 			if used {
-				reply(ctx, fmt.Sprintf("验签失败：签名已被使用过（重放保护）。\n%s\n该签名在当前作用域已经成功验证过一次；如确需重复验签，管理员可发送「签名设置 重放保护 关闭」。临时缓存已删除。", common))
+				reply(ctx, fmt.Sprintf("验签失败：签名已被使用过（重放保护，按用户计次）。\n%s\n你在当前作用域已经成功验证过该签名一次；同一作用域内其他用户仍可各自验证一次。如确需重复验证，管理员可发送「签名设置 重放保护 关闭」。临时缓存已删除。", common))
 				return false
 			}
 		}
@@ -2638,16 +2638,16 @@ func verifyTemp(ctx *zero.Ctx, uid int64, rec *core.SignatureRecord, tmpPath, ac
 	}
 	replayNote := ""
 	if !res.Legacy && job.cfg.Replay == core.ReplayStrict {
-		already, merr := getStore().MarkSignatureUsed(job.scopeID, rec.SigID, env.ExpiresAt, now)
+		already, merr := getStore().MarkSignatureUsed(job.scopeID, uid, rec.SigID, env.ExpiresAt, now)
 		if merr != nil {
 			replyError(ctx, "记录签名使用状态失败：%v", merr)
 			return false
 		}
 		if already {
-			reply(ctx, fmt.Sprintf("验签失败：签名已被使用过（重放保护）。\n%s\n临时缓存已删除。", common))
+			reply(ctx, fmt.Sprintf("验签失败：签名已被使用过（重放保护，按用户计次）。\n%s\n临时缓存已删除。", common))
 			return false
 		}
-		replayNote = "\n重放保护：本次验签成功已记录，该签名在当前作用域不能再次通过。"
+		replayNote = "\n重放保护：本次验签成功已记录；你在当前作用域对该签名的一次使用已消耗（其他用户仍可各自验证一次）。"
 	}
 	trustNote := ""
 	if trustDesc := trustDisplay(job.cfg.KeyTrust); trustDesc != "" {

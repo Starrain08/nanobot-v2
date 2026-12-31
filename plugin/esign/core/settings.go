@@ -405,14 +405,16 @@ func (s *Store) IsTrusted(ownerUID int64, fingerprint, keyID string) (trusted bo
 	return false, false, nil
 }
 
-// IsSignatureUsed 查询签名编号在指定作用域是否已经被使用过（用于防重放）。
-func (s *Store) IsSignatureUsed(scopeID int64, sigID string) (bool, error) {
+// IsSignatureUsed 查询某用户是否在指定作用域已经使用过该签名编号（用于防重放）。
+// 重放保护粒度为「作用域 + 验签用户 + 签名编号」：同一作用域内每个用户对同一个 .sig
+// 各自可以成功验签一次，不同用户互不影响；不同作用域之间也互相独立。
+func (s *Store) IsSignatureUsed(scopeID int64, userID int64, sigID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureLoadedLocked(); err != nil {
 		return false, err
 	}
-	key := strconv.FormatInt(scopeID, 10) + ":" + NormalizeSigID(sigID)
+	key := replayKey(scopeID, userID, sigID)
 	exp, ok := s.state.Used[key]
 	if !ok {
 		return false, nil
@@ -423,10 +425,14 @@ func (s *Store) IsSignatureUsed(scopeID int64, sigID string) (bool, error) {
 	return true, nil
 }
 
-// MarkSignatureUsed 原子标记签名编号已在指定作用域使用；若已存在则返回 true。
-// 会自动清理已过期的使用记录，避免状态无限增长。
-func (s *Store) MarkSignatureUsed(scopeID int64, sigID string, expiresAt int64, now int64) (alreadyUsed bool, err error) {
-	key := strconv.FormatInt(scopeID, 10) + ":" + NormalizeSigID(sigID)
+func replayKey(scopeID, userID int64, sigID string) string {
+	return strconv.FormatInt(scopeID, 10) + ":" + strconv.FormatInt(userID, 10) + ":" + NormalizeSigID(sigID)
+}
+
+// MarkSignatureUsed 原子标记某用户已在指定作用域对签名编号使用一次；若该用户已使用过则返回 true。
+// 会自动清理已过期的使用记录（不影响其他用户/作用域），永久签名记录（expiresAt=0）不会被清理。
+func (s *Store) MarkSignatureUsed(scopeID int64, userID int64, sigID string, expiresAt int64, now int64) (alreadyUsed bool, err error) {
+	key := replayKey(scopeID, userID, sigID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureLoadedLocked(); err != nil {

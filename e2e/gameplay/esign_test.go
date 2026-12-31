@@ -1874,3 +1874,79 @@ func TestEsignImageSignModes(t *testing.T) {
 	}
 	waitTempClean(t)
 }
+
+// 重放保护按「作用域 + 验签用户 + 签名编号」计次：
+// 同一群内每个用户都能各自成功验证同一个 .sig 一次；同一用户第二次被拒绝；
+// 同一用户在另一个群/作用域又可以有新的一次配额。
+func TestEsignReplayPerUserPerScope(t *testing.T) {
+	h := newHarness(t)
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	group := "G_ESIGN_REPLAY_" + suffix
+	group2 := "G_ESIGN_REPLAY2_" + suffix
+	userA := "U_ESIGN_RA_" + suffix
+	userB := "U_ESIGN_RB_" + suffix
+	data := []byte("per-user per-scope replay protection payload")
+	env, fp := mustExtSignatureRange(t, "ed25519", "K777777777777", "doc.txt", "file", data, time.Now().Unix(), time.Now().Unix()+3600)
+	sigJSON, _ := core.MarshalEnvelope(env)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/doc.txt":
+			_, _ = w.Write(data)
+		case "/doc.sig":
+			_, _ = w.Write(sigJSON)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srcAtt := []esignAttachment{{ContentType: "file", Filename: "doc.txt", URL: srv.URL + "/doc.txt", Size: len(data)}}
+	sigAtt := []esignAttachment{{ContentType: "file", Filename: "doc.sig", URL: srv.URL + "/doc.sig", Size: len(sigJSON)}}
+
+	// 每个验签用户维护各自个人信任列表。
+	esignSayWait(t, h, group, userA, "签名设置 信任指纹 "+fp+" K777777777777", nil, "已信任公钥指纹")
+	esignSayWait(t, h, group, userB, "签名设置 信任指纹 "+fp+" K777777777777", nil, "已信任公钥指纹")
+
+	runFlow := func(grp, usr, want string) string {
+		esignFeed(t, h, grp, usr, "文件验签", nil)
+		esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+		esignFeed(t, h, grp, usr, "", srcAtt)
+		esignCollectUntil(t, h, "请上传对应的 .sig", 30*time.Second)
+		esignFeed(t, h, grp, usr, "", sigAtt)
+		return esignCollectUntil(t, h, want, 30*time.Second)
+	}
+	clearFlow := func(grp, usr string) {
+		esignFeed(t, h, grp, usr, "文件验签", nil)
+		esignCollectUntil(t, h, "已进入文件验签流程", 10*time.Second)
+	}
+
+	// 用户 A 第一次成功。
+	got := runFlow(group, userA, "验签通过")
+	if !strings.Contains(got, "验签通过") || !strings.Contains(got, "已在当前作用域") && !strings.Contains(got, "其他用户仍可各自验证一次") {
+		t.Fatalf("userA first verify unexpected: %q", got)
+	}
+	// 用户 A 第二次：重放拒绝；说明按用户计次。
+	got = runFlow(group, userA, "重放保护")
+	if !strings.Contains(got, "已被使用过") || !strings.Contains(got, "按用户计次") || !strings.Contains(got, "其他用户仍可各自验证一次") {
+		t.Fatalf("userA second verify should be replay with per-user explanation: %q", got)
+	}
+	clearFlow(group, userA)
+
+	// 同一作用域下用户 B 仍可成功验证同一个 .sig 一次。
+	got = runFlow(group, userB, "验签通过")
+	if !strings.Contains(got, "验签通过") {
+		t.Fatalf("userB first verify in same scope should pass: %q", got)
+	}
+	got = runFlow(group, userB, "重放保护")
+	if !strings.Contains(got, "已被使用过") {
+		t.Fatalf("userB second verify should be replay: %q", got)
+	}
+	clearFlow(group, userB)
+
+	// 用户 A 在另一个作用域（另一个群）可以再验证同一个 .sig 一次。
+	got = runFlow(group2, userA, "验签通过")
+	if !strings.Contains(got, "验签通过") {
+		t.Fatalf("userA in another scope should get a fresh replay quota: %q", got)
+	}
+	clearFlow(group2, userA)
+	waitTempClean(t)
+}

@@ -539,24 +539,34 @@ func TestStoreSettingsTrustAndReplay(t *testing.T) {
 	}
 
 	// 已用签名记录持久化 + 过期清理
-	if used, _ := st2.IsSignatureUsed(100, "S0123456789AB"); used {
+	if used, _ := st2.IsSignatureUsed(100, 1, "S0123456789AB"); used {
 		t.Fatal("new sig should not be used")
 	}
 	now := time.Now().Unix()
-	if already, err := st2.MarkSignatureUsed(100, "S0123456789AB", now+3600, now); err != nil || already {
+	if already, err := st2.MarkSignatureUsed(100, 1, "S0123456789AB", now+3600, now); err != nil || already {
 		t.Fatalf("first mark: already=%v err=%v", already, err)
 	}
-	if already, err := st2.MarkSignatureUsed(100, "S0123456789AB", now+3600, now); err != nil || !already {
+	if already, err := st2.MarkSignatureUsed(100, 1, "S0123456789AB", now+3600, now); err != nil || !already {
 		t.Fatalf("second mark should be replay: already=%v err=%v", already, err)
 	}
-	if used, _ := st2.IsSignatureUsed(100, "S0123456789AB"); !used {
+	if used, _ := st2.IsSignatureUsed(100, 1, "S0123456789AB"); !used {
 		t.Fatal("used should persist")
 	}
-	if used, _ := st2.IsSignatureUsed(101, "S0123456789AB"); used {
+	if used, _ := st2.IsSignatureUsed(101, 1, "S0123456789AB"); used {
 		t.Fatal("different scope should be independent")
 	}
+	// 同一作用域，另一个用户可以各自验证一次；同一用户再次验证仍被拒绝。
+	if already, err := st2.MarkSignatureUsed(100, 2, "S0123456789AB", now+3600, now); err != nil || already {
+		t.Fatalf("second user in same scope should have independent replay quota: already=%v err=%v", already, err)
+	}
+	if already, err := st2.MarkSignatureUsed(100, 2, "S0123456789AB", now+3600, now); err != nil || !already {
+		t.Fatalf("second user second verification should be replay: already=%v err=%v", already, err)
+	}
+	if used, _ := st2.IsSignatureUsed(100, 1, "S0123456789AB"); !used {
+		t.Fatal("first user record should remain used")
+	}
 	// 过期记录自动清理
-	if already, err := st2.MarkSignatureUsed(100, "S0123456789AB", now+3600, now+7200); err != nil || already {
+	if already, err := st2.MarkSignatureUsed(100, 1, "S0123456789AB", now+3600, now+7200); err != nil || already {
 		t.Fatalf("expired used record should be pruned: already=%v err=%v", already, err)
 	}
 }
@@ -619,14 +629,14 @@ func TestInfiniteValidityAndCustomTTLParsing(t *testing.T) {
 	// 重放记录 expiresAt=0 永不过期、不会被清理。
 	dir := t.TempDir()
 	st := NewStore(dir)
-	if already, err := st.MarkSignatureUsed(9, "S0123456789AB", 0, now); err != nil || already {
+	if already, err := st.MarkSignatureUsed(9, 7, "S0123456789AB", 0, now); err != nil || already {
 		t.Fatalf("mark infinite used: already=%v err=%v", already, err)
 	}
-	if used, _ := st.IsSignatureUsed(9, "S0123456789AB"); !used {
+	if used, _ := st.IsSignatureUsed(9, 7, "S0123456789AB"); !used {
 		t.Fatal("infinite used record should stay used")
 	}
 	// 即使经过很久并触发清理，永久记录仍存在。
-	if already, err := st.MarkSignatureUsed(9, "S0123456789AB", 0, now+100*365*86400); err != nil || !already {
+	if already, err := st.MarkSignatureUsed(9, 7, "S0123456789AB", 0, now+100*365*86400); err != nil || !already {
 		t.Fatalf("infinite used record should not be pruned: already=%v err=%v", already, err)
 	}
 }
