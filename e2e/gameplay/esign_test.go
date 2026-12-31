@@ -1802,6 +1802,13 @@ func TestEsignImageSignModes(t *testing.T) {
 			t.Fatalf("weak verify reply missing %q: %q", want, got)
 		}
 	}
+	// 签名时通过基座群信息接口读取群名并写入溯源信息，点击签名者信息应显示真实群名。
+	weakSigBytes, _ := base64.StdEncoding.DecodeString(weakEnv.Signature)
+	weakSigID := core.SigIDFromSignature(weakSigBytes)
+	got = esignClickButton(t, h, group, admin, fmt.Sprintf("esign:signer:%d:%s", h.uid(admin), weakSigID), "签名者信息")
+	if !strings.Contains(got, "签名所在群聊：测试群（群 ID：") {
+		t.Fatalf("signer info should display real group name resolved via GroupInfo: %q", got)
+	}
 	waitTempClean(t)
 
 	// ---- 强签名模式：生成纯强签名信封（不含视觉参考），裁切+压缩后的图片必须失败。

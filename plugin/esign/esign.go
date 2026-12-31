@@ -1434,6 +1434,58 @@ func captureSignerInfo(ctx *zero.Ctx) (uid int64, name string, gid int64, gname 
 	return
 }
 
+type signGroupNameEntry struct {
+	name    string
+	expires time.Time
+}
+
+var (
+	signGroupNameMu    sync.Mutex
+	signGroupNameCache = map[int64]signGroupNameEntry{}
+)
+
+// resolveGroupName 通过基座群信息接口读取群名并做短时缓存。
+// 群消息事件本身不带 group_name，必须在签名阶段按群 ID 反查；失败时返回空，
+// 签名者信息里仍显示群 ID，不影响签名流程。
+func resolveGroupName(ctx *zero.Ctx, gid int64) string {
+	if gid == 0 || ctx == nil || ctx.Event == nil {
+		return ""
+	}
+	now := time.Now()
+	signGroupNameMu.Lock()
+	if ent, ok := signGroupNameCache[gid]; ok && now.Before(ent.expires) {
+		signGroupNameMu.Unlock()
+		return ent.name
+	}
+	signGroupNameMu.Unlock()
+	bot, ok := nb.BotOf(ctx.Event.SelfID)
+	if !ok || bot == nil {
+		return ""
+	}
+	oid, ok := bot.IDs().OID(gid)
+	if !ok || strings.TrimSpace(oid) == "" {
+		return ""
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	name := ""
+	info, err := bot.GroupInfo(cctx, oid)
+	if err == nil && info != nil {
+		name = strings.TrimSpace(info.GroupName)
+	}
+	if len([]rune(name)) > 80 {
+		name = string([]rune(name)[:80])
+	}
+	ttl := 10 * time.Minute
+	if name == "" {
+		ttl = time.Minute
+	}
+	signGroupNameMu.Lock()
+	signGroupNameCache[gid] = signGroupNameEntry{name: name, expires: now.Add(ttl)}
+	signGroupNameMu.Unlock()
+	return name
+}
+
 // isEsignPendingSignUpload 仅当当前用户自己发起过待签流程时才接收其上传的文件。
 func isEsignPendingSignUpload(ctx *zero.Ctx) bool {
 	if ctx == nil || ctx.Event == nil {
@@ -1654,6 +1706,11 @@ func handleSign(ctx *zero.Ctx, rest, defaultMode string) {
 }
 
 func runSignJob(ctx *zero.Ctx, uid int64, rec *core.KeyRecord, job signJob, att nb.Attachment, fileName, mediaType string) {
+	// 群消息事件不带群名：在异步签名阶段通过群信息接口反查（带缓存），
+	// 写入签名溯源信息，验签结果里的「查看签名者信息」即可显示真实群名。
+	if job.groupID != 0 && job.groupName == "" {
+		job.groupName = resolveGroupName(ctx, job.groupID)
+	}
 	limit := limitForMode(job.mode)
 	tmpPath, digest, size, err := downloadToTemp(att, limit, job.hashAlg)
 	if err != nil {
